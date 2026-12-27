@@ -1,4 +1,4 @@
-"""Local browser-use 1.0 runner with portal login, ask_human escalation, and audit reporting."""
+"""Local browser-use 1.0 runner with portal login, Q&A memory, JD context capture, and reporting."""
 
 from __future__ import annotations
 
@@ -14,19 +14,23 @@ os.environ.setdefault("ANONYMIZED_TELEMETRY", "false")
 
 from browser_use import Agent, Browser
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
 from apply_pilot.config import BrowserMode, Settings
 from apply_pilot.llm_factory import create_llm
 from apply_pilot.prompts import build_system_message, build_task_prompt
+from apply_pilot.qa_memory import QAMemoryStore, extract_learnable_interventions
 from apply_pilot.schemas import (
     ApplicationReport,
     HumanInterventionLog,
+    QAEntry,
+    apply_runtime_state,
     load_profile,
-    merge_human_interventions,
+    validate_http_url,
 )
-from apply_pilot.tools import build_human_tools
+from apply_pilot.tools import AgentRunState, build_agent_tools
 
 console = Console()
 
@@ -127,16 +131,19 @@ def _print_summary(
         else "[bold red]NO — VERIFY IMMEDIATELY[/bold red]"
     )
     resume_text = "[green]YES[/green]" if report.resume_uploaded else "[yellow]NO[/yellow]"
-    stage_text = report.current_stage or "-"
+    stage_text = escape(report.current_stage) if report.current_stage else "-"
 
-    header = (
-        f"URL: {report.url}\n"
-        f"Status: [{status_style}]{report.status}[/{status_style}]\n"
-        f"Resume Uploaded: {resume_text}    "
-        f"Stopped Before Submit: {submit_text}\n"
-        f"Pages Visited: {report.pages_visited}    Current Stage: {stage_text}\n"
-        f"Report Saved: {report_path}"
-    )
+    header_lines = [
+        f"URL: {escape(report.url)}",
+        f"Status: [{status_style}]{report.status}[/{status_style}]",
+        f"Resume Uploaded: {resume_text}    Stopped Before Submit: {submit_text}",
+        f"Pages Visited: {report.pages_visited}    Current Stage: {stage_text}",
+        f"Report Saved: {escape(str(report_path))}",
+    ]
+    if report.qa_memory_hits:
+        header_lines.append(
+            "Q&A Memory Hits: " + escape(", ".join(report.qa_memory_hits))
+        )
 
     steps = getattr(result, "steps", None)
     duration_s = getattr(result, "duration_s", None)
@@ -155,20 +162,53 @@ def _print_summary(
         if usage_dict:
             metrics.append("Usage: " + ", ".join(f"{k}={v}" for k, v in usage_dict.items()))
     if metrics:
-        header += "\n" + " | ".join(metrics)
+        header_lines.append(" | ".join(metrics))
 
     console.print()
-    console.print(Panel(header, title="ApplyPilot Run Summary", border_style="cyan"))
+    console.print(Panel("\n".join(header_lines), title="ApplyPilot Run Summary", border_style="cyan"))
+
+    ctx = report.job_context
+    if ctx and any([ctx.company, ctx.role_title, ctx.location, ctx.key_requirements, ctx.summary]):
+        ctx_lines = [
+            f"[bold]Company:[/bold] {escape(ctx.company or '-')}",
+            f"[bold]Role:[/bold] {escape(ctx.role_title or '-')}",
+            f"[bold]Location:[/bold] {escape(ctx.location or '-')}",
+        ]
+        if ctx.key_requirements:
+            ctx_lines.append(
+                "[bold]Key Requirements:[/bold] " + escape(", ".join(ctx.key_requirements))
+            )
+        if ctx.summary:
+            ctx_lines.append(f"[bold]Summary:[/bold] {escape(ctx.summary)}")
+        console.print(Panel("\n".join(ctx_lines), title="Job Context", border_style="blue"))
 
     filled_table = Table(title=f"Filled Fields ({len(report.filled_fields)})", show_lines=True)
     filled_table.add_column("Field Name", style="cyan")
     filled_table.add_column("Value Used", style="white")
     if report.filled_fields:
         for entry in report.filled_fields:
-            filled_table.add_row(entry.field_name, entry.value_used)
+            filled_table.add_row(escape(entry.field_name), escape(entry.value_used))
     else:
         filled_table.add_row("(none)", "-")
     console.print(filled_table)
+
+    if report.tailored_responses:
+        tailored_table = Table(
+            title=f"Tailored Responses ({len(report.tailored_responses)})",
+            show_lines=True,
+        )
+        tailored_table.add_column("Field", style="cyan")
+        tailored_table.add_column("Question", style="dim")
+        tailored_table.add_column("Drafted Answer", style="white")
+        tailored_table.add_column("Grounded Sources", style="green")
+        for item in report.tailored_responses:
+            tailored_table.add_row(
+                escape(item.field_name),
+                escape(item.question),
+                escape(item.answer),
+                escape(", ".join(item.grounded_sources) or "-"),
+            )
+        console.print(tailored_table)
 
     flagged_table = Table(
         title=f"Flagged Fields — Human Review Required ({len(report.flagged_fields)})",
@@ -178,7 +218,7 @@ def _print_summary(
     flagged_table.add_column("Reason", style="white")
     if report.flagged_fields:
         for entry in report.flagged_fields:
-            flagged_table.add_row(entry.field_name, entry.reason)
+            flagged_table.add_row(escape(entry.field_name), escape(entry.reason))
     else:
         flagged_table.add_row("(none)", "-")
     console.print(flagged_table)
@@ -194,15 +234,15 @@ def _print_summary(
         interventions_table.add_column("Human Response", style="green")
         for item in report.human_interventions:
             interventions_table.add_row(
-                item.category,
-                item.field_name or "-",
-                item.question,
-                item.human_response,
+                escape(item.category),
+                escape(item.field_name or "-"),
+                escape(item.question),
+                escape(item.human_response),
             )
         console.print(interventions_table)
 
     if report.notes:
-        console.print(Panel(report.notes, title="Agent Notes", border_style="dim"))
+        console.print(Panel(escape(report.notes), title="Agent Notes", border_style="dim"))
 
 
 def _should_pause_for_review(settings: Settings, wait_for_human: bool, result: Any) -> bool:
@@ -219,6 +259,84 @@ def _should_pause_for_review(settings: Settings, wait_for_human: bool, result: A
     return True
 
 
+async def _prompt_learn_interventions(
+    interventions: list[HumanInterventionLog],
+    qa_store: QAMemoryStore,
+    *,
+    company: str | None = None,
+) -> list[QAEntry]:
+    """Offer opt-in saving of concrete `missing_required_field` answers to the Q&A bank."""
+    learnable = extract_learnable_interventions(interventions)
+    if not learnable:
+        return []
+
+    saved: list[QAEntry] = []
+    console.print()
+    console.print(
+        Panel(
+            f"Found {len(learnable)} concrete answer(s) provided during this run.\n"
+            f"Q&A Bank Path: {escape(str(qa_store.path))}",
+            title="Save Answers to Q&A Memory? (Opt-In)",
+            border_style="green",
+        )
+    )
+
+    for item in learnable:
+        label = item.field_name or item.question
+        console.print(f"\n[bold cyan]Field:[/bold cyan] {escape(label)}")
+        console.print(f"[dim]Question:[/dim] {escape(item.question)}")
+        console.print(f"[bold green]Answer:[/bold green] {escape(item.human_response)}")
+        try:
+            choice = await asyncio.to_thread(
+                input,
+                "Save to Q&A memory? [g=global / c=company-only / n=no] (default: n): ",
+            )
+        except (EOFError, KeyboardInterrupt):
+            console.print("[dim]Skipped remaining learning prompts.[/dim]")
+            break
+
+        norm = choice.strip().lower()
+        if norm in ("g", "global"):
+            entry = qa_store.upsert(
+                field_key=label,
+                question=item.question,
+                answer=item.human_response,
+                scope="global",
+                source="human_intervention",
+            )
+            saved.append(entry)
+            console.print(f"[green]Saved globally as[/green] {escape(entry.field_key)} ({escape(entry.id)})")
+        elif norm in ("c", "company"):
+            target_company = company.strip() if company and company.strip() else ""
+            if not target_company:
+                try:
+                    raw_co = await asyncio.to_thread(input, "Company name for scoping: ")
+                    target_company = raw_co.strip()
+                except (EOFError, KeyboardInterrupt):
+                    console.print("[dim]Skipped remaining learning prompts.[/dim]")
+                    break
+            if not target_company:
+                console.print("[yellow]No company name given; skipped saving this entry.[/yellow]")
+                continue
+            entry = qa_store.upsert(
+                field_key=label,
+                question=item.question,
+                answer=item.human_response,
+                scope="company",
+                company=target_company,
+                source="human_intervention",
+            )
+            saved.append(entry)
+            console.print(
+                f"[green]Saved for {escape(entry.company or target_company)} as[/green] "
+                f"{escape(entry.field_key)} ({escape(entry.id)})"
+            )
+        else:
+            console.print("[dim]Skipped.[/dim]")
+
+    return saved
+
+
 async def run_application_async(
     url: str,
     profile_path: Path,
@@ -228,14 +346,19 @@ async def run_application_async(
     runs_dir: Path = Path("data/runs"),
     wait_for_human: bool = True,
     interactive: bool = True,
+    learn: bool = True,
+    qa_bank_path: Path | None = None,
 ) -> tuple[ApplicationReport, Path]:
-    """Validate inputs, launch/attach browser via browser-use 1.0, run agent, and save report."""
-    # Enforce telemetry opt-out before launching browser/agent.
+    """Validate inputs, launch/attach browser via browser-use 1.0, run agent, save report, and learn."""
     os.environ["ANONYMIZED_TELEMETRY"] = "true" if settings.anonymized_telemetry else "false"
 
-    # Fail fast BEFORE launching browser if profile, resume PDF, or API key is invalid.
+    validated_url = validate_http_url(url)
+    # Fail fast BEFORE launching browser if profile, resume PDF, Q&A bank, or API key is invalid.
     profile = load_profile(profile_path)
     llm = create_llm(settings)
+
+    qa_store = QAMemoryStore(qa_bank_path if qa_bank_path is not None else settings.qa_bank_path)
+    qa_entries = qa_store.get_prompt_entries(max_entries=25)
 
     run_dir = _create_run_dir(runs_dir)
     browser = _build_browser(
@@ -244,15 +367,21 @@ async def run_application_async(
         headless=settings.headless,
     )
 
-    interventions: list[HumanInterventionLog] = []
-    tools = build_human_tools(
-        interventions,
+    state = AgentRunState()
+    tools = build_agent_tools(
+        state,
+        qa_store=qa_store,
         interactive=interactive,
         headless=settings.headless,
     )
 
     agent = Agent(
-        task=build_task_prompt(url=url, profile=profile, dry_run=dry_run),
+        task=build_task_prompt(
+            url=validated_url,
+            profile=profile,
+            dry_run=dry_run,
+            qa_entries=qa_entries,
+        ),
         llm=llm,
         browser=browser,
         tools=tools,
@@ -264,12 +393,12 @@ async def run_application_async(
 
     result: Any = None
     try:
-        console.print(f"[cyan]Starting ApplyPilot run[/cyan] -> {url}")
+        console.print(f"[cyan]Starting ApplyPilot run[/cyan] -> {escape(validated_url)}")
         console.print(
-            f"[dim]Provider: {settings.llm_provider} ({settings.llm_model}) | "
+            f"[dim]Provider: {escape(settings.llm_provider)} ({escape(settings.llm_model)}) | "
             f"Browser: {settings.browser_mode} | Interactive: {interactive and not settings.headless} | "
-            f"Max steps: {settings.max_steps} | Headless: {settings.headless} | "
-            f"Run dir: {run_dir}[/dim]"
+            f"QA Bank Entries: {len(qa_entries)} | Max steps: {settings.max_steps} | "
+            f"Headless: {settings.headless} | Run dir: {escape(str(run_dir))}[/dim]"
         )
         try:
             result = await agent.run(max_steps=settings.max_steps)
@@ -278,13 +407,28 @@ async def run_application_async(
                 raise RuntimeError(_format_chrome_attach_error(exc)) from exc
             raise
 
-        report = _extract_report(url=url, result=result)
-        report = merge_human_interventions(report, interventions)
+        report = _extract_report(url=validated_url, result=result)
+        # Authoritative overwrite for human_interventions; attach runtime job_context & memory hits.
+        report = apply_runtime_state(
+            report,
+            runtime_interventions=state.interventions,
+            runtime_job_context=state.job_context,
+            runtime_memory_hits=state.memory_hits,
+        )
 
         report_path = run_dir / "report.json"
         report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
 
         _print_summary(report=report, report_path=report_path, result=result)
+
+        steps = getattr(result, "steps", None)
+        if learn and interactive and not settings.headless and steps != 0:
+            detected_company = report.job_context.company if report.job_context else None
+            await _prompt_learn_interventions(
+                state.interventions,
+                qa_store,
+                company=detected_company,
+            )
 
         if _should_pause_for_review(settings, wait_for_human, result):
             console.print()
@@ -301,7 +445,7 @@ async def run_application_async(
         try:
             await browser.stop()
         except Exception as exc:
-            console.print(f"[yellow]Warning while closing browser: {exc}[/yellow]")
+            console.print(f"[yellow]Warning while closing browser: {escape(str(exc))}[/yellow]")
 
 
 def run_application(
@@ -313,6 +457,8 @@ def run_application(
     runs_dir: Path = Path("data/runs"),
     wait_for_human: bool = True,
     interactive: bool = True,
+    learn: bool = True,
+    qa_bank_path: Path | None = None,
 ) -> tuple[ApplicationReport, Path]:
     """Synchronous entry point for running an application fill job."""
     return asyncio.run(
@@ -324,6 +470,8 @@ def run_application(
             runs_dir=runs_dir,
             wait_for_human=wait_for_human,
             interactive=interactive,
+            learn=learn,
+            qa_bank_path=qa_bank_path,
         )
     )
 
@@ -331,6 +479,7 @@ def run_application(
 async def run_login_session_async(url: str, browser_profile_dir: Path) -> None:
     """Open a persistent Chromium session to `<url>` for manual portal login (zero LLM cost)."""
     os.environ["ANONYMIZED_TELEMETRY"] = "false"
+    validated_url = validate_http_url(url)
 
     browser = _build_browser(
         "chromium",
@@ -340,12 +489,12 @@ async def run_login_session_async(url: str, browser_profile_dir: Path) -> None:
     resolved_dir = browser_profile_dir.expanduser().resolve()
 
     try:
-        console.print(f"[cyan]Opening persistent browser profile:[/cyan] {resolved_dir}")
-        console.print(f"[cyan]Navigating to:[/cyan] {url}")
+        console.print(f"[cyan]Opening persistent browser profile:[/cyan] {escape(str(resolved_dir))}")
+        console.print(f"[cyan]Navigating to:[/cyan] {escape(validated_url)}")
         await browser.start()
 
         cdp = browser._cdp()  # noqa: SLF001 - verified browser-use 1.0.12 CDP helper
-        await asyncio.to_thread(cdp, "Page.navigate", url=url)
+        await asyncio.to_thread(cdp, "Page.navigate", url=validated_url)
         try:
             await asyncio.to_thread(cdp, "Page.bringToFront")
         except Exception:
@@ -363,7 +512,7 @@ async def run_login_session_async(url: str, browser_profile_dir: Path) -> None:
         try:
             await browser.stop()
         except Exception as exc:
-            console.print(f"[yellow]Warning while closing browser: {exc}[/yellow]")
+            console.print(f"[yellow]Warning while closing browser: {escape(str(exc))}[/yellow]")
 
 
 def run_login_session(url: str, browser_profile_dir: Path) -> None:

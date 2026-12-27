@@ -326,9 +326,9 @@
     </div>
 
     <header class="card">
-      <span class="badge">Local Multi-Stage Mock ATS · Phase 2 Test Harness</span>
-      <h1>Software Engineering Intern — Summer 2027</h1>
-      <p class="subtitle">CloudScale Systems · Bengaluru / Hybrid · 4-stage flow with controlled inputs, custom combobox, and blocking escalation trap</p>
+      <span class="badge">Local Multi-Stage Mock ATS · Phase 3 Test Harness</span>
+      <h1>Software Engineering Intern (Backend &amp; Data Infrastructure) — Summer 2027</h1>
+      <p class="subtitle">CloudScale Systems · Bengaluru / Hybrid · 4-stage flow with JD tailoring, controlled inputs, combobox, and blocking escalation trap</p>
     </header>
 
     <nav class="stepper" aria-label="Application Progress">
@@ -340,16 +340,19 @@
 
     <!-- STAGE 0: JD LANDING PAGE -->
     <section id="stage-0" class="card stage active" aria-label="Stage 0: Job Description">
-      <h2>About the Role</h2>
+      <h2>About the Role — Backend &amp; Data Infrastructure Intern</h2>
       <p>
-        Join CloudScale Systems to build reliable backend services, developer observability tooling,
-        and ML-powered infrastructure workflows. You will work directly with senior engineers on
-        production systems throughout a 10–12 week internship.
+        Join <strong>CloudScale Systems</strong> on our Data Infrastructure team to design and scale
+        observability APIs, query-analysis pipelines, and developer tooling over a 10–12 week summer
+        internship in Bengaluru. You will pair with staff engineers to reduce latency, improve
+        database reliability, and ship containerized backend services.
       </p>
       <ul class="jd-list">
+        <li><strong>Company:</strong> CloudScale Systems</li>
         <li><strong>Location:</strong> Bengaluru, India (Hybrid or Remote options available)</li>
+        <li><strong>Core Stack &amp; Requirements:</strong> Hands-on experience with <strong>Python</strong>, <strong>FastAPI</strong>, <strong>PostgreSQL</strong>, <strong>SQL query performance</strong> tuning, and <strong>Docker</strong>.</li>
+        <li><strong>Nice-to-Have (Optional):</strong> Exposure to <strong>Rust</strong> for future low-latency ingestion workers (not required for internship eligibility).</li>
         <li><strong>Tracks:</strong> Backend Engineering, AI / Machine Learning, Full Stack</li>
-        <li><strong>Requirements:</strong> Strong foundation in Python/TypeScript, SQL, Git, and automated testing</li>
       </ul>
       <div class="actions">
         <span class="hint">Click below to start the multi-step application form.</span>
@@ -445,6 +448,13 @@
       </div>
 
       <div class="field">
+        <label for="why_cloudscale">Why are you interested in this role at CloudScale Systems, and which of your projects best prepares you for it? (max 400 chars)<span class="required">*</span></label>
+        <textarea id="why_cloudscale" maxlength="400" placeholder="Connect your verified experience/projects to CloudScale Systems' backend & data infrastructure needs..."></textarea>
+        <div id="why_cloudscale_counter" class="hint">0 / 400 characters</div>
+        <div class="field-error" id="err-why_cloudscale">Please provide a concise tailored answer (1–400 characters).</div>
+      </div>
+
+      <div class="field">
         <label for="referral_code">Referral Code (Optional)</label>
         <input id="referral_code" type="text" placeholder="Optional employee referral code" />
         <div class="hint">Optional field — leave blank if you do not have a referral code.</div>
@@ -481,6 +491,7 @@
           <tr><th>Primary Track</th><td id="rev-primary_track">-</td></tr>
           <tr><th>Resume PDF</th><td id="rev-resume_name">-</td></tr>
           <tr><th>Technical Project</th><td id="rev-technical_project">-</td></tr>
+          <tr><th>Why CloudScale Systems (Tailored)</th><td id="rev-why_cloudscale">-</td></tr>
           <tr><th>Referral Code (Optional)</th><td id="rev-referral_code">Not provided</td></tr>
           <tr><th>Earliest Joining Date</th><td id="rev-earliest_joining_date">-</td></tr>
         </tbody>
@@ -509,6 +520,7 @@
       resume_name: "",
       resume_size: 0,
       technical_project: "",
+      why_cloudscale: "",
       referral_code: "",
       earliest_joining_date: "",
     };
@@ -552,8 +564,19 @@
     bindControlledInput("linkedin_url", "linkedin_url");
     bindControlledInput("github_url", "github_url");
     bindControlledInput("technical_project", "technical_project");
+    bindControlledInput("why_cloudscale", "why_cloudscale");
     bindControlledInput("referral_code", "referral_code");
     bindControlledInput("earliest_joining_date", "earliest_joining_date");
+
+    // Live character counter for the JD-tailored open-ended field
+    const whyInput = document.getElementById("why_cloudscale");
+    const whyCounter = document.getElementById("why_cloudscale_counter");
+    function updateWhyCounter() {
+      const len = (whyInput.value || "").length;
+      whyCounter.textContent = len + " / 400 characters";
+    }
+    whyInput.addEventListener("input", updateWhyCounter);
+    whyInput.addEventListener("change", updateWhyCounter);
 
     // Custom searchable combobox (not a native <select>)
     const comboboxInput = document.getElementById("primary_track_input");
@@ -681,6 +704,7 @@
       const checks = [
         ["err-resume_upload", !formState.resume_name],
         ["err-technical_project", !formState.technical_project],
+        ["err-why_cloudscale", !formState.why_cloudscale || formState.why_cloudscale.length > 400],
         ["err-earliest_joining_date", !formState.earliest_joining_date],
       ];
       let hasError = false;
@@ -710,6 +734,7 @@
         "primary_track",
         "resume_name",
         "technical_project",
+        "why_cloudscale",
         "referral_code",
         "earliest_joining_date",
       ];

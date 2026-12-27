@@ -3,6 +3,7 @@
 
 # Personal candidate data & local artifacts (never commit)
 data/profile.json
+data/qa_bank.json
 data/resumes/
 data/browser_profile/
 data/runs/

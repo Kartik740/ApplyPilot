@@ -72,7 +72,18 @@ apply-pilot login --url "https://internshala.com/login"
 
 Opens your isolated persistent Chromium profile (`BROWSER_PROFILE_DIR`) directly to the URL so you can handle OAuth, 2FA, or CAPTCHAs once and press Enter to save session cookies.
 
-### 4. Apply (dry-run form fill) on a target URL
+### 4. Manage the local Q&A memory bank (`data/qa_bank.json`)
+
+```powershell
+apply-pilot qa list
+apply-pilot qa add --key earliest_joining_date --question "Earliest joining date?" --answer "2027-05-15"
+apply-pilot qa search "joining date" --company "CloudScale Systems"
+apply-pilot qa remove earliest_joining_date
+```
+
+All `qa`, `test-local`, and `apply` commands accept `--qa-bank PATH` to target an isolated Q&A bank file. During interactive runs, concrete answers given via `ask_human` (`missing_required_field`) are offered for opt-in saving (`g`=global, `c`=company-only, `n`=no); pass `--no-learn` to skip post-run learning prompts.
+
+### 5. Apply (dry-run form fill) on a target URL
 
 ```powershell
 # Using isolated persistent Chromium profile (default)
@@ -106,21 +117,24 @@ pytest tests/test_schemas.py
 │   ├── config.py        # Pydantic Settings loading .env
 │   ├── schemas.py       # CandidateProfile + ApplicationReport models
 │   ├── llm_factory.py   # ChatGoogle / ChatOpenAI / ChatAnthropic / ChatBrowserUse
-│   ├── prompts.py       # Multi-page, React-safe, no-submit & ask_human prompts
-│   ├── tools.py         # browser-use 1.0 Tools registering async ask_human
-│   ├── runner.py        # Local chromium/chrome runner, login session, audit report
-│   └── cli.py           # Typer CLI: validate, login, test-local, apply
+│   ├── prompts.py       # Multi-page, React-safe, JD-tailoring & Q&A prompts
+│   ├── qa_memory.py     # Atomic persistent Q&A memory bank (data/qa_bank.json)
+│   ├── tools.py         # browser-use 1.0 Tools: ask_human, save_job_context, lookup_qa_memory
+│   ├── runner.py        # Local chromium/chrome runner, login, opt-in learning, report
+│   └── cli.py           # Typer CLI: validate, login, test-local, apply, qa
 └── tests/
     ├── mock_ats_form.html
     ├── mock_multipage_ats.html
     ├── test_schemas.py
-    └── test_phase2.py
+    ├── test_phase2.py
+    └── test_phase3.py
 ```
 
 ## Roadmap
 
 - **Phase 1 (Complete):** Core repo, strict Pydantic schemas, LLM factory, local browser wrapper, dry-run CLI, structured audit report, single-page Mock ATS test harness.
-- **Phase 2 (Current):** Persistent portal login flow (`login`), `Browser('chrome')` attachment, interactive `ask_human` escalation tool, multi-page ATS navigation, 4-stage Mock ATS harness.
+- **Phase 2 (Complete):** Persistent portal login flow (`login`), `Browser('chrome')` attachment, interactive `ask_human` escalation tool, multi-page ATS navigation, 4-stage Mock ATS harness.
+- **Phase 3 (Current):** Job description context capture (`save_job_context`), grounded open-ended tailoring, persistent Q&A memory bank (`data/qa_bank.json`) with opt-in learning and `apply-pilot qa` CLI.
 - **Phase 3:** Job description extraction, tailored drafting, persistent Q&A memory bank.
 - **Phase 4:** SQLite tracker, deduplication, sequential batch queue.
 - **Phase 5:** Multi-resume routing, rate-limit resilience, artifact archiving.

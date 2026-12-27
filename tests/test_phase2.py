@@ -216,9 +216,13 @@ def test_application_report_defaults_and_intervention_merging() -> None:
     merged = merge_human_interventions(report_with_echo, captured)
     assert merged.pages_visited == 4
     assert merged.current_stage == "Review & Submit"
-    assert len(merged.human_interventions) == 2
+    # Authoritative mode (default): deterministic runtime list replaces LLM-echoed entries
+    assert len(merged.human_interventions) == 1
     assert merged.human_interventions[0].human_response == "15 May 2027"
-    assert merged.human_interventions[1].category == "custom_widget"
+
+    merged_non_auth = merge_human_interventions(report_with_echo, captured, authoritative=False)
+    assert len(merged_non_auth.human_interventions) == 2
+    assert merged_non_auth.human_interventions[1].category == "custom_widget"
 
 
 def test_phase2_prompt_policies(monkeypatch: pytest.MonkeyPatch) -> None:

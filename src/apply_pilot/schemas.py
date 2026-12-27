@@ -6,6 +6,7 @@ import json
 import re
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import (
     BaseModel,
@@ -157,6 +158,53 @@ class HumanInterventionLog(BaseModel):
     human_response: str
 
 
+class JobContext(BaseModel):
+    """Structured snapshot of the job posting extracted before leaving the JD page."""
+
+    company: str = ""
+    role_title: str = ""
+    location: str = ""
+    key_requirements: list[str] = Field(default_factory=list)
+    summary: str = ""
+
+
+class TailoredResponseLog(BaseModel):
+    """Audit record for a JD-tailored, profile-grounded open-ended answer."""
+
+    field_name: str
+    question: str
+    answer: str
+    grounded_sources: list[str] = Field(default_factory=list)
+
+
+QAScope = Literal["global", "company"]
+QASource = Literal["human_intervention", "manual_cli"]
+
+
+class QAEntry(BaseModel):
+    """Persistent learned Q&A entry stored in data/qa_bank.json."""
+
+    id: str = Field(min_length=1)
+    field_key: str = Field(min_length=1)
+    question_patterns: list[str] = Field(default_factory=list)
+    answer: str = Field(min_length=1)
+    scope: QAScope = "global"
+    company: str | None = None
+    source: QASource = "human_intervention"
+    created_at: str
+    updated_at: str
+
+    @model_validator(mode="after")
+    def _validate_scope_company(self) -> QAEntry:
+        if self.scope == "company":
+            if not self.company or not self.company.strip():
+                raise ValueError("company is required when scope == 'company'")
+            self.company = self.company.strip().lower()
+        else:
+            self.company = None
+        return self
+
+
 class ApplicationReport(BaseModel):
     """Structured audit report returned by the browser-use Agent."""
 
@@ -170,13 +218,25 @@ class ApplicationReport(BaseModel):
     pages_visited: int = 1
     current_stage: str = ""
     human_interventions: list[HumanInterventionLog] = Field(default_factory=list)
+    job_context: JobContext | None = None
+    tailored_responses: list[TailoredResponseLog] = Field(default_factory=list)
+    qa_memory_hits: list[str] = Field(default_factory=list)
 
 
 def merge_human_interventions(
     report: ApplicationReport,
     captured: list[HumanInterventionLog],
+    *,
+    authoritative: bool = True,
 ) -> ApplicationReport:
-    """Merge runtime-captured ask_human logs into an ApplicationReport without losing or duplicating entries."""
+    """Attach runtime-captured ask_human logs to an ApplicationReport.
+
+    When `authoritative=True` (default when tools.py recorder is active), the deterministic
+    runtime list replaces any LLM-echoed entries so formatted tool replies never duplicate.
+    """
+    if authoritative:
+        return report.model_copy(update={"human_interventions": list(captured)})
+
     merged: list[HumanInterventionLog] = list(captured)
     seen = {
         (
@@ -198,6 +258,51 @@ def merge_human_interventions(
             merged.append(item)
             seen.add(key)
     return report.model_copy(update={"human_interventions": merged})
+
+
+def apply_runtime_state(
+    report: ApplicationReport,
+    *,
+    runtime_interventions: list[HumanInterventionLog] | None = None,
+    runtime_job_context: JobContext | None = None,
+    runtime_memory_hits: list[str] | None = None,
+) -> ApplicationReport:
+    """Deterministically apply runtime tool state onto the final ApplicationReport."""
+    updates: dict[str, object] = {}
+
+    if runtime_interventions is not None:
+        updates["human_interventions"] = list(runtime_interventions)
+
+    if runtime_job_context is not None:
+        updates["job_context"] = runtime_job_context
+
+    if runtime_memory_hits is not None:
+        merged_hits: list[str] = []
+        seen_hits: set[str] = set()
+        for key in [*runtime_memory_hits, *report.qa_memory_hits]:
+            normalized = key.strip().lower()
+            if normalized and normalized not in seen_hits:
+                merged_hits.append(key.strip())
+                seen_hits.add(normalized)
+        updates["qa_memory_hits"] = merged_hits
+
+    return report.model_copy(update=updates) if updates else report
+
+
+def validate_http_url(url: str) -> str:
+    """Ensure a URL uses http/https with a non-empty host before launching a browser."""
+    cleaned = url.strip()
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid URL {url!r}: expected an http:// or https:// URL with a non-empty host ({exc})."
+        ) from exc
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(
+            f"Invalid URL {url!r}: expected an http:// or https:// URL with a non-empty host."
+        )
+    return cleaned
 
 
 def load_profile(profile_path: Path) -> CandidateProfile:
