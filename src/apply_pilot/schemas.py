@@ -139,6 +139,24 @@ class FlaggedField(BaseModel):
     reason: str
 
 
+InterventionCategory = Literal[
+    "captcha",
+    "login_or_2fa",
+    "missing_required_field",
+    "custom_widget",
+    "other",
+]
+
+
+class HumanInterventionLog(BaseModel):
+    """Record of an interactive escalation requested via the ask_human tool."""
+
+    category: InterventionCategory
+    field_name: str | None = None
+    question: str
+    human_response: str
+
+
 class ApplicationReport(BaseModel):
     """Structured audit report returned by the browser-use Agent."""
 
@@ -149,6 +167,37 @@ class ApplicationReport(BaseModel):
     resume_uploaded: bool
     stopped_before_submit: bool
     notes: str = ""
+    pages_visited: int = 1
+    current_stage: str = ""
+    human_interventions: list[HumanInterventionLog] = Field(default_factory=list)
+
+
+def merge_human_interventions(
+    report: ApplicationReport,
+    captured: list[HumanInterventionLog],
+) -> ApplicationReport:
+    """Merge runtime-captured ask_human logs into an ApplicationReport without losing or duplicating entries."""
+    merged: list[HumanInterventionLog] = list(captured)
+    seen = {
+        (
+            item.category,
+            (item.field_name or "").strip().lower(),
+            item.question.strip().lower(),
+            item.human_response.strip().lower(),
+        )
+        for item in merged
+    }
+    for item in report.human_interventions:
+        key = (
+            item.category,
+            (item.field_name or "").strip().lower(),
+            item.question.strip().lower(),
+            item.human_response.strip().lower(),
+        )
+        if key not in seen:
+            merged.append(item)
+            seen.add(key)
+    return report.model_copy(update={"human_interventions": merged})
 
 
 def load_profile(profile_path: Path) -> CandidateProfile:

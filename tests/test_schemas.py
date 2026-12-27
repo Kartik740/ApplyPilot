@@ -149,19 +149,21 @@ def test_config_defaults_and_empty_key_normalization(monkeypatch: pytest.MonkeyP
         "MAX_STEPS",
         "ENABLE_JUDGE",
         "HEADLESS",
+        "BROWSER_MODE",
     ):
         monkeypatch.delenv(key, raising=False)
 
     settings = Settings(_env_file=None, google_api_key="   ")  # type: ignore[call-arg]
     assert settings.anonymized_telemetry is False
     assert settings.llm_provider == "google"
-    assert settings.llm_model == "gemini-2.5-flash"
+    assert settings.llm_model == "gemini-3.5-flash-lite"
     assert settings.google_api_key is None
     assert settings.get_api_key() is None
     assert settings.api_key_env_var() == "GOOGLE_API_KEY"
-    assert settings.max_steps == 25
+    assert settings.max_steps == 40
     assert settings.enable_judge is False
     assert settings.headless is False
+    assert settings.browser_mode == "chromium"
 
 
 def test_config_provider_api_key_selection() -> None:
@@ -180,7 +182,7 @@ def test_prompts_enforce_hard_rules(monkeypatch: pytest.MonkeyPatch) -> None:
     target_url = "http://127.0.0.1:54321/"
 
     system_msg = build_system_message()
-    assert "NEVER click" in system_msg
+    assert "STRICTLY FORBIDDEN" in system_msg
     assert "Submit Application" in system_msg
     assert "ZERO HALLUCINATION" in system_msg
     assert "flagged_fields" in system_msg

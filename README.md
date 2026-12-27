@@ -29,7 +29,7 @@ Configure environment variables:
 
 ```powershell
 Copy-Item .env.example .env
-# Edit .env and add the API key matching LLM_PROVIDER (default: GOOGLE_API_KEY)
+# Edit .env and add the API key matching LLM_PROVIDER (default: GOOGLE_API_KEY, model: gemini-3.5-flash-lite)
 ```
 
 Copy and customize your real candidate profile (gitignored):
@@ -47,20 +47,42 @@ Copy-Item data\profile.example.json data\profile.json
 apply-pilot validate --profile data/profile.example.json
 ```
 
-### 2. Run safe end-to-end test against the local Mock ATS form
+### 2. Run safe end-to-end test against the local Mock ATS forms
 
 Requires an API key configured in `.env` matching `LLM_PROVIDER`:
 
 ```powershell
+# Single-page mock form (default)
 apply-pilot test-local
+
+# 4-stage multi-page mock ATS (controlled inputs, searchable combobox, blocking ask_human trap, review page)
+apply-pilot test-local --scenario multipage
+
+# Non-interactive run (never blocks on ask_human input)
+apply-pilot test-local --scenario multipage --no-interactive
 ```
 
-This starts a temporary HTTP server on `127.0.0.1` serving `tests/mock_ats_form.html`, launches a local Chromium browser with `keep_alive=True`, runs the agent with `data/profile.example.json` and `data/sample_resume.pdf`, saves the audit report to `data/runs/<timestamp>/report.json`, and keeps the browser open until you press Enter.
+This starts a temporary HTTP server on `127.0.0.1`, launches a local Chromium browser with `keep_alive=True`, runs the agent with `data/profile.example.json` and `data/sample_resume.pdf`, saves the audit report to `data/runs/<timestamp>/report.json`, and keeps the browser open until you press Enter (unless the run failed at step 0 before touching the browser).
 
-### 3. Apply (dry-run form fill) on a target URL
+### 3. Log into a job portal manually (zero LLM cost)
 
 ```powershell
-apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --profile data/profile.json --max-steps 25
+apply-pilot login --url "https://internshala.com/login"
+```
+
+Opens your isolated persistent Chromium profile (`BROWSER_PROFILE_DIR`) directly to the URL so you can handle OAuth, 2FA, or CAPTCHAs once and press Enter to save session cookies.
+
+### 4. Apply (dry-run form fill) on a target URL
+
+```powershell
+# Using isolated persistent Chromium profile (default)
+apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --profile data/profile.json --max-steps 40
+
+# Attaching to your open local Chrome browser (Chrome 136+ remote debugging approval required)
+apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --browser-mode chrome
+
+# Non-interactive mode
+apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --no-interactive
 ```
 
 ## Running Unit Tests
@@ -84,18 +106,21 @@ pytest tests/test_schemas.py
 │   ├── config.py        # Pydantic Settings loading .env
 │   ├── schemas.py       # CandidateProfile + ApplicationReport models
 │   ├── llm_factory.py   # ChatGoogle / ChatOpenAI / ChatAnthropic / ChatBrowserUse
-│   ├── prompts.py       # Strict no-submit, zero-hallucination prompts
-│   ├── runner.py        # Local Browser('chromium', keep_alive=True) + Agent runner
-│   └── cli.py           # Typer CLI: validate, test-local, apply
+│   ├── prompts.py       # Multi-page, React-safe, no-submit & ask_human prompts
+│   ├── tools.py         # browser-use 1.0 Tools registering async ask_human
+│   ├── runner.py        # Local chromium/chrome runner, login session, audit report
+│   └── cli.py           # Typer CLI: validate, login, test-local, apply
 └── tests/
     ├── mock_ats_form.html
-    └── test_schemas.py
+    ├── mock_multipage_ats.html
+    ├── test_schemas.py
+    └── test_phase2.py
 ```
 
 ## Roadmap
 
-- **Phase 1 (Current):** Core repo, strict Pydantic schemas, LLM factory, local browser wrapper, dry-run CLI, structured audit report, Mock ATS test harness.
-- **Phase 2:** Persistent portal login flow, `Browser('chrome')` attachment, interactive `ask_human` tool, multi-page ATS navigation.
+- **Phase 1 (Complete):** Core repo, strict Pydantic schemas, LLM factory, local browser wrapper, dry-run CLI, structured audit report, single-page Mock ATS test harness.
+- **Phase 2 (Current):** Persistent portal login flow (`login`), `Browser('chrome')` attachment, interactive `ask_human` escalation tool, multi-page ATS navigation, 4-stage Mock ATS harness.
 - **Phase 3:** Job description extraction, tailored drafting, persistent Q&A memory bank.
 - **Phase 4:** SQLite tracker, deduplication, sequential batch queue.
 - **Phase 5:** Multi-resume routing, rate-limit resilience, artifact archiving.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Annotated
@@ -26,10 +27,22 @@ console = Console()
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _make_single_file_handler(html_bytes: bytes) -> type[BaseHTTPRequestHandler]:
+class BrowserModeOption(str, Enum):
+    chromium = "chromium"
+    chrome = "chrome"
+
+
+class ScenarioOption(str, Enum):
+    single = "single"
+    multipage = "multipage"
+
+
+def _make_single_file_handler(html_bytes: bytes, route_name: str) -> type[BaseHTTPRequestHandler]:
+    allowed_paths = ("/", f"/{route_name}")
+
     class MockATSHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
-            if self.path in ("/", "/mock_ats_form.html"):
+            if self.path in allowed_paths:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(html_bytes)))
@@ -47,7 +60,7 @@ def _make_single_file_handler(html_bytes: bytes) -> type[BaseHTTPRequestHandler]
 
 def _start_mock_ats_server(html_path: Path) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
     html_bytes = html_path.read_bytes()
-    handler = _make_single_file_handler(html_bytes)
+    handler = _make_single_file_handler(html_bytes, html_path.name)
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     host, port = server.server_address
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -111,6 +124,7 @@ def validate(
         "Telemetry Disabled",
         "[green]Yes[/green]" if not settings.anonymized_telemetry else "[yellow]No[/yellow]",
     )
+    table.add_row("Browser Mode", settings.browser_mode)
     table.add_row(
         "Runtime Flags",
         f"max_steps={settings.max_steps}, headless={settings.headless}, enable_judge={settings.enable_judge}",
@@ -125,8 +139,48 @@ def validate(
         )
 
 
+@app.command()
+def login(
+    url: Annotated[
+        str,
+        typer.Option("--url", help="Portal login URL to open in persistent Chromium (no LLM cost)."),
+    ],
+    browser_profile_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--browser-profile-dir",
+            help="Persistent Chromium profile directory (defaults to BROWSER_PROFILE_DIR).",
+        ),
+    ] = None,
+) -> None:
+    """Open a persistent local Chromium session for manual portal login (OAuth, 2FA, CAPTCHA) with zero LLM cost."""
+    try:
+        settings = load_settings()
+    except ValidationError as exc:
+        console.print(f"[bold red]Configuration validation failed:[/bold red]\n{exc}")
+        raise typer.Exit(code=1) from exc
+
+    target_dir = browser_profile_dir if browser_profile_dir is not None else settings.browser_profile_dir
+
+    from apply_pilot.runner import run_login_session
+
+    try:
+        run_login_session(url=url, browser_profile_dir=target_dir)
+    except Exception as exc:
+        console.print(f"[bold red]Login session failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
 @app.command("test-local")
 def test_local(
+    scenario: Annotated[
+        ScenarioOption,
+        typer.Option(
+            "--scenario",
+            case_sensitive=False,
+            help="Local Mock ATS scenario to test (single or multipage).",
+        ),
+    ] = ScenarioOption.single,
     profile: Annotated[
         Path | None,
         typer.Option("--profile", help="Profile JSON path (defaults to data/profile.example.json)."),
@@ -135,21 +189,32 @@ def test_local(
         int | None,
         typer.Option("--max-steps", min=1, max=200, help="Override MAX_STEPS for this run."),
     ] = None,
+    no_interactive: Annotated[
+        bool,
+        typer.Option(
+            "--no-interactive",
+            help="Disable interactive ask_human terminal prompts (flag blockers and exit safely instead).",
+        ),
+    ] = False,
 ) -> None:
-    """Serve tests/mock_ats_form.html locally and run a safe dry-run test with the sample profile and resume."""
+    """Serve a local Mock ATS form and run a safe dry-run test with the sample profile and resume."""
     overrides: dict[str, object] = {}
     if max_steps is not None:
         overrides["max_steps"] = max_steps
     settings = load_settings(**overrides)
 
-    html_path = REPO_ROOT / "tests" / "mock_ats_form.html"
+    filename = (
+        "mock_multipage_ats.html"
+        if scenario == ScenarioOption.multipage
+        else "mock_ats_form.html"
+    )
+    html_path = REPO_ROOT / "tests" / filename
     if not html_path.exists():
         console.print(f"[bold red]Mock ATS form not found:[/bold red] {html_path}")
         raise typer.Exit(code=1)
 
     target_profile = profile if profile is not None else (REPO_ROOT / "data" / "profile.example.json")
 
-    # Pre-validate before spinning up the local HTTP server or importing browser-use runner.
     try:
         load_profile(target_profile)
     except (FileNotFoundError, ValueError, ValidationError) as exc:
@@ -158,16 +223,18 @@ def test_local(
 
     from apply_pilot.runner import run_application
 
+    interactive = (not no_interactive) and (not settings.headless)
     server, thread, url = _start_mock_ats_server(html_path)
-    console.print(f"[green]Serving Mock ATS form at[/green] {url}")
+    console.print(f"[green]Serving Mock ATS ({scenario.value}) at[/green] {url}")
     try:
         run_application(
             url=url,
             profile_path=target_profile,
             settings=settings,
             dry_run=True,
+            interactive=interactive,
         )
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         console.print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
     finally:
@@ -191,11 +258,28 @@ def apply(
         int | None,
         typer.Option("--max-steps", min=1, max=200, help="Override MAX_STEPS for this run."),
     ] = None,
+    browser_mode: Annotated[
+        BrowserModeOption | None,
+        typer.Option(
+            "--browser-mode",
+            case_sensitive=False,
+            help="Browser mode: chromium (isolated persistent profile) or chrome (attach to open local Chrome).",
+        ),
+    ] = None,
+    no_interactive: Annotated[
+        bool,
+        typer.Option(
+            "--no-interactive",
+            help="Disable interactive ask_human terminal prompts (flag blockers and exit safely instead).",
+        ),
+    ] = False,
 ) -> None:
     """Fill a target application URL using profile facts and stop before final submission."""
     overrides: dict[str, object] = {}
     if max_steps is not None:
         overrides["max_steps"] = max_steps
+    if browser_mode is not None:
+        overrides["browser_mode"] = browser_mode.value
     settings = load_settings(**overrides)
 
     target_profile = profile if profile is not None else settings.profile_path
@@ -208,14 +292,16 @@ def apply(
 
     from apply_pilot.runner import run_application
 
+    interactive = (not no_interactive) and (not settings.headless)
     try:
         run_application(
             url=url,
             profile_path=target_profile,
             settings=settings,
             dry_run=True,
+            interactive=interactive,
         )
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         console.print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
 

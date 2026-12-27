@@ -9,6 +9,7 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LLMProvider = Literal["google", "openai", "anthropic", "browser_use"]
+BrowserMode = Literal["chromium", "chrome"]
 
 PROVIDER_API_KEY_ENV: dict[LLMProvider, str] = {
     "google": "GOOGLE_API_KEY",
@@ -31,16 +32,17 @@ class Settings(BaseSettings):
     anonymized_telemetry: bool = False
 
     llm_provider: LLMProvider = "google"
-    llm_model: str = "gemini-2.5-flash"
+    llm_model: str = "gemini-3.5-flash-lite"
 
     google_api_key: str | None = Field(default=None, repr=False)
     openai_api_key: str | None = Field(default=None, repr=False)
     anthropic_api_key: str | None = Field(default=None, repr=False)
     browser_use_api_key: str | None = Field(default=None, repr=False)
 
-    max_steps: int = Field(default=25, ge=1, le=200)
+    max_steps: int = Field(default=40, ge=1, le=200)
     enable_judge: bool = False
     headless: bool = False
+    browser_mode: BrowserMode = "chromium"
 
     browser_profile_dir: Path = Path("./data/browser_profile")
     profile_path: Path = Path("./data/profile.json")
