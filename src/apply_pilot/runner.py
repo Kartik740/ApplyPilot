@@ -1,10 +1,11 @@
-"""Local browser-use 1.0 runner with portal login, Q&A memory, JD context capture, and reporting."""
+"""Local browser-use 1.0 runner with portal login, Q&A memory, SQLite tracking, and dedup."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -26,13 +27,30 @@ from apply_pilot.schemas import (
     ApplicationReport,
     HumanInterventionLog,
     QAEntry,
+    RunExecutionMeta,
     apply_runtime_state,
     load_profile,
     validate_http_url,
 )
 from apply_pilot.tools import AgentRunState, build_agent_tools
+from apply_pilot.tracker import ApplicationRecord, ApplicationStatus, ApplicationTracker
 
 console = Console()
+
+
+class DuplicateApplicationError(RuntimeError):
+    """Raised when a target URL is already tracked and the run is declined or blocked."""
+
+
+@dataclass
+class RunOutcome:
+    """Complete result returned by `run_application` / `run_application_async`."""
+
+    report: ApplicationReport
+    report_path: Path
+    meta: RunExecutionMeta
+    application_id: int | None = None
+    final_status: str = ""
 
 
 def _create_run_dir(base_dir: Path = Path("data/runs")) -> Path:
@@ -71,6 +89,43 @@ def _format_chrome_attach_error(exc: Exception) -> str:
         "(or enable remote debugging in chrome://inspect/#remote-debugging on Chrome 136+).\n"
         "  2. Or switch back to the isolated persistent browser with `--browser-mode chromium` "
         "(you can log into portals first using `apply-pilot login --url <URL>`)."
+    )
+
+
+def _safe_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    return None
+
+
+def _build_execution_meta(
+    settings: Settings,
+    result: Any,
+    run_dir: Path,
+    report_path: Path,
+) -> RunExecutionMeta:
+    """Extract provider/model/steps/duration/cost/usage into a typed RunExecutionMeta."""
+    raw_usage = getattr(result, "usage", None)
+    usage_dict: dict[str, Any] = dict(raw_usage) if raw_usage else {}
+
+    duration_val = getattr(result, "duration_s", None)
+    cost_val = getattr(result, "cost_usd", None)
+
+    return RunExecutionMeta(
+        provider=settings.llm_provider,
+        model=settings.llm_model,
+        steps=_safe_int(getattr(result, "steps", None)),
+        duration_seconds=float(duration_val) if isinstance(duration_val, (int, float)) else None,
+        cost_usd=float(cost_val) if isinstance(cost_val, (int, float)) else None,
+        input_tokens=_safe_int(usage_dict.get("input")),
+        output_tokens=_safe_int(usage_dict.get("output")),
+        cache_read_tokens=_safe_int(usage_dict.get("cache_read")),
+        cache_write_tokens=_safe_int(usage_dict.get("cache_write")),
+        requests=_safe_int(usage_dict.get("requests")),
+        run_dir=str(run_dir),
+        report_path=str(report_path),
     )
 
 
@@ -113,10 +168,28 @@ def _extract_report(url: str, result: Any) -> ApplicationReport:
     )
 
 
+def _print_duplicate_warning(existing: list[ApplicationRecord]) -> None:
+    table = Table(title="Duplicate URL Already Tracked", show_lines=True, border_style="yellow")
+    table.add_column("ID", style="cyan")
+    table.add_column("Status", style="yellow")
+    table.add_column("Company", style="white")
+    table.add_column("Role", style="white")
+    table.add_column("Created", style="dim")
+    for rec in existing:
+        table.add_row(
+            str(rec.id),
+            escape(rec.status),
+            escape(rec.company or "-"),
+            escape(rec.role_title or "-"),
+            escape(rec.created_at),
+        )
+    console.print(table)
+
+
 def _print_summary(
     report: ApplicationReport,
+    meta: RunExecutionMeta,
     report_path: Path,
-    result: Any,
 ) -> None:
     """Render a clean terminal summary of the application fill run."""
     status_style = {
@@ -141,26 +214,30 @@ def _print_summary(
         f"Report Saved: {escape(str(report_path))}",
     ]
     if report.qa_memory_hits:
-        header_lines.append(
-            "Q&A Memory Hits: " + escape(", ".join(report.qa_memory_hits))
-        )
-
-    steps = getattr(result, "steps", None)
-    duration_s = getattr(result, "duration_s", None)
-    cost_usd = getattr(result, "cost_usd", None)
-    usage = getattr(result, "usage", None)
+        header_lines.append("Q&A Memory Hits: " + escape(", ".join(report.qa_memory_hits)))
 
     metrics: list[str] = []
-    if steps is not None:
-        metrics.append(f"Steps: {steps}")
-    if isinstance(duration_s, (int, float)):
-        metrics.append(f"Duration: {duration_s:.1f}s")
-    if isinstance(cost_usd, (int, float)):
-        metrics.append(f"Cost: ${cost_usd:.5f}")
-    if usage:
-        usage_dict = dict(usage)
-        if usage_dict:
-            metrics.append("Usage: " + ", ".join(f"{k}={v}" for k, v in usage_dict.items()))
+    if meta.steps is not None:
+        metrics.append(f"Steps: {meta.steps}")
+    if meta.duration_seconds is not None:
+        metrics.append(f"Duration: {meta.duration_seconds:.1f}s")
+    if meta.cost_usd is not None:
+        metrics.append(f"Cost: ${meta.cost_usd:.5f}")
+    elif meta.input_tokens is not None or meta.output_tokens is not None:
+        metrics.append("Cost: n/a")
+
+    token_parts: list[str] = []
+    if meta.input_tokens is not None:
+        token_parts.append(f"in={meta.input_tokens}")
+    if meta.output_tokens is not None:
+        token_parts.append(f"out={meta.output_tokens}")
+    if meta.cache_read_tokens is not None:
+        token_parts.append(f"cache_read={meta.cache_read_tokens}")
+    if meta.requests is not None:
+        token_parts.append(f"req={meta.requests}")
+    if token_parts:
+        metrics.append("Tokens: " + ", ".join(token_parts))
+
     if metrics:
         header_lines.append(" | ".join(metrics))
 
@@ -305,7 +382,9 @@ async def _prompt_learn_interventions(
                 source="human_intervention",
             )
             saved.append(entry)
-            console.print(f"[green]Saved globally as[/green] {escape(entry.field_key)} ({escape(entry.id)})")
+            console.print(
+                f"[green]Saved globally as[/green] {escape(entry.field_key)} ({escape(entry.id)})"
+            )
         elif norm in ("c", "company"):
             target_company = company.strip() if company and company.strip() else ""
             if not target_company:
@@ -337,6 +416,44 @@ async def _prompt_learn_interventions(
     return saved
 
 
+async def _prompt_status_confirmation(
+    tracker: ApplicationTracker,
+    app_id: int,
+    default_status: str,
+) -> str:
+    """Prompt the user to update the tracked application status after manual review."""
+    try:
+        raw = await asyncio.to_thread(
+            input,
+            f"Mark application #{app_id} status? [s=submitted / r=ready_for_review / k=skipped / f=failed] (default: r): ",
+        )
+    except (EOFError, KeyboardInterrupt):
+        return default_status
+
+    choice = raw.strip().lower()
+    mapping: dict[str, ApplicationStatus] = {
+        "s": "submitted",
+        "submitted": "submitted",
+        "r": "ready_for_review",
+        "ready_for_review": "ready_for_review",
+        "k": "skipped",
+        "skipped": "skipped",
+        "f": "failed",
+        "failed": "failed",
+    }
+    if not choice:
+        chosen: ApplicationStatus = "ready_for_review"
+    elif choice in mapping:
+        chosen = mapping[choice]
+    else:
+        console.print(f"[yellow]Unrecognized choice {escape(choice)!r}; keeping '{escape(default_status)}'.[/yellow]")
+        return default_status
+
+    tracker.update_status(app_id, chosen)
+    console.print(f"[green]Updated application #{app_id} status ->[/green] {chosen}")
+    return chosen
+
+
 async def run_application_async(
     url: str,
     profile_path: Path,
@@ -348,14 +465,36 @@ async def run_application_async(
     interactive: bool = True,
     learn: bool = True,
     qa_bank_path: Path | None = None,
-) -> tuple[ApplicationReport, Path]:
-    """Validate inputs, launch/attach browser via browser-use 1.0, run agent, save report, and learn."""
+    tracker_db_path: Path | None = None,
+    force: bool = False,
+    confirm_status: bool = True,
+) -> RunOutcome:
+    """Validate inputs, dedup-check SQLite, launch browser, run agent, record telemetry & report."""
     os.environ["ANONYMIZED_TELEMETRY"] = "true" if settings.anonymized_telemetry else "false"
 
     validated_url = validate_http_url(url)
-    # Fail fast BEFORE launching browser if profile, resume PDF, Q&A bank, or API key is invalid.
     profile = load_profile(profile_path)
     llm = create_llm(settings)
+
+    tracker = ApplicationTracker(tracker_db_path) if tracker_db_path is not None else None
+    if tracker is not None and not force:
+        existing = tracker.find_existing_by_url(validated_url)
+        if existing:
+            _print_duplicate_warning(existing)
+            if not interactive or settings.headless:
+                raise DuplicateApplicationError(
+                    f"URL already tracked as application #{existing[0].id} "
+                    f"({existing[0].status}). Pass --force to run anyway."
+                )
+            try:
+                ans = await asyncio.to_thread(
+                    input,
+                    "Already tracked above. Continue anyway? [y/N]: ",
+                )
+            except (EOFError, KeyboardInterrupt) as exc:
+                raise DuplicateApplicationError("Aborted by user (duplicate URL already tracked).") from exc
+            if ans.strip().lower() not in ("y", "yes"):
+                raise DuplicateApplicationError("Aborted by user (duplicate URL already tracked).")
 
     qa_store = QAMemoryStore(qa_bank_path if qa_bank_path is not None else settings.qa_bank_path)
     qa_entries = qa_store.get_prompt_entries(max_entries=25)
@@ -408,7 +547,6 @@ async def run_application_async(
             raise
 
         report = _extract_report(url=validated_url, result=result)
-        # Authoritative overwrite for human_interventions; attach runtime job_context & memory hits.
         report = apply_runtime_state(
             report,
             runtime_interventions=state.interventions,
@@ -418,8 +556,35 @@ async def run_application_async(
 
         report_path = run_dir / "report.json"
         report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        meta = _build_execution_meta(settings, result, run_dir, report_path)
 
-        _print_summary(report=report, report_path=report_path, result=result)
+        app_id: int | None = None
+        final_status = report.status
+        if tracker is not None:
+            app_id = tracker.record_run(
+                report=report,
+                meta=meta,
+                resume_path=profile.files.resume_pdf,
+            )
+
+        _print_summary(report=report, meta=meta, report_path=report_path)
+
+        if tracker is not None and app_id is not None:
+            console.print(
+                f"[dim]Tracked in SQLite as application #{app_id} ({escape(str(tracker.db_path))})[/dim]"
+            )
+            if report.job_context and report.job_context.company and report.job_context.role_title:
+                similar = tracker.find_similar_company_role(
+                    report.job_context.company,
+                    report.job_context.role_title,
+                    exclude_id=app_id,
+                )
+                if similar:
+                    ids_str = ", ".join(f"#{rec.id} ({rec.status})" for rec in similar[:5])
+                    console.print(
+                        f"[yellow]Note: Similar company + role already exists under a different URL:[/yellow] "
+                        f"{escape(ids_str)}"
+                    )
 
         steps = getattr(result, "steps", None)
         if learn and interactive and not settings.headless and steps != 0:
@@ -440,7 +605,23 @@ async def run_application_async(
             except (EOFError, KeyboardInterrupt):
                 pass
 
-        return report, report_path
+        if (
+            tracker is not None
+            and app_id is not None
+            and confirm_status
+            and interactive
+            and not settings.headless
+            and steps != 0
+        ):
+            final_status = await _prompt_status_confirmation(tracker, app_id, report.status)
+
+        return RunOutcome(
+            report=report,
+            report_path=report_path,
+            meta=meta,
+            application_id=app_id,
+            final_status=final_status,
+        )
     finally:
         try:
             await browser.stop()
@@ -459,7 +640,10 @@ def run_application(
     interactive: bool = True,
     learn: bool = True,
     qa_bank_path: Path | None = None,
-) -> tuple[ApplicationReport, Path]:
+    tracker_db_path: Path | None = None,
+    force: bool = False,
+    confirm_status: bool = True,
+) -> RunOutcome:
     """Synchronous entry point for running an application fill job."""
     return asyncio.run(
         run_application_async(
@@ -472,6 +656,9 @@ def run_application(
             interactive=interactive,
             learn=learn,
             qa_bank_path=qa_bank_path,
+            tracker_db_path=tracker_db_path,
+            force=force,
+            confirm_status=confirm_status,
         )
     )
 

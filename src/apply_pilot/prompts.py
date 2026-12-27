@@ -61,6 +61,9 @@ NON-NEGOTIABLE SAFETY & ACCURACY RULES:
    - EFFICIENCY (BATCHING): On each stage, batch DOM inspection (read all visible inputs, labels,
      required markers, dropdown options, character limits, and validation errors in ONE script) and
      batch filling of known fields on the current stage together rather than issuing one JS step per field.
+   - `js()` IIFE RULE: When executing multi-statement JavaScript via `js(...)`, wrap it as an
+     immediately invoked expression `(() => { ...; return result; })()` — NEVER pass a bare
+     `() => { ... }` function literal (raw expressions are evaluated, not auto-invoked).
    - Do NOT rely on naive `el.value = "..."` JavaScript assignments alone: React/Vue/Angular
      controlled inputs ignore them and fail validation when clicking "Next" or "Save and Continue".
    - Prefer native typing/click interactions; if you set a value via JavaScript, use the native

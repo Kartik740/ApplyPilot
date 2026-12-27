@@ -223,6 +223,23 @@ class ApplicationReport(BaseModel):
     qa_memory_hits: list[str] = Field(default_factory=list)
 
 
+class RunExecutionMeta(BaseModel):
+    """Structured telemetry for an agent run (kept separate from report.json)."""
+
+    provider: str = ""
+    model: str = ""
+    steps: int | None = None
+    duration_seconds: float | None = None
+    cost_usd: float | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    requests: int | None = None
+    run_dir: str = ""
+    report_path: str = ""
+
+
 def merge_human_interventions(
     report: ApplicationReport,
     captured: list[HumanInterventionLog],

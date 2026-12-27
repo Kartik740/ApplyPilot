@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 import threading
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,11 +14,18 @@ import typer
 from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
+from rich.panel import Panel
 from rich.table import Table
 
 from apply_pilot.config import load_settings
 from apply_pilot.qa_memory import QAMemoryStore, normalize_company
 from apply_pilot.schemas import load_profile, validate_http_url
+from apply_pilot.tracker import (
+    VALID_APPLICATION_STATUSES,
+    ApplicationTracker,
+    EnqueueResult,
+    QueueStatus,
+)
 
 app = typer.Typer(
     name="apply-pilot",
@@ -30,7 +39,20 @@ qa_app = typer.Typer(
     help="Manage the local persistent Q&A memory bank (data/qa_bank.json).",
     no_args_is_help=True,
 )
+tracker_app = typer.Typer(
+    name="tracker",
+    help="Inspect, update, and export tracked applications (SQLite).",
+    no_args_is_help=True,
+)
+queue_app = typer.Typer(
+    name="queue",
+    help="Manage and sequentially run the application URL queue.",
+    no_args_is_help=True,
+)
+
 app.add_typer(qa_app, name="qa")
+app.add_typer(tracker_app, name="tracker")
+app.add_typer(queue_app, name="queue")
 
 console = Console()
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -83,9 +105,11 @@ def _start_mock_ats_server(html_path: Path) -> tuple[ThreadingHTTPServer, thread
 
 
 def _resolve_qa_bank_path(qa_bank: Path | None) -> Path:
-    if qa_bank is not None:
-        return qa_bank
-    return load_settings().qa_bank_path
+    return qa_bank if qa_bank is not None else load_settings().qa_bank_path
+
+
+def _resolve_tracker_db_path(db: Path | None) -> Path:
+    return db if db is not None else load_settings().tracker_db_path
 
 
 def _render_qa_table(entries: list, title: str) -> None:
@@ -109,6 +133,25 @@ def _render_qa_table(entries: list, title: str) -> None:
     else:
         table.add_row("-", "(none)", "-", "-", "-", "-")
     console.print(table)
+
+
+def _render_enqueue_result(result: EnqueueResult) -> None:
+    console.print(
+        f"[green]Added:[/green] {len(result.added)}    "
+        f"[yellow]Skipped:[/yellow] {len(result.skipped)}    "
+        f"[red]Invalid:[/red] {len(result.invalid)}"
+    )
+    for item in result.added:
+        console.print(f"  [green]+[/green] #{item.id} {escape(item.canonical_url)}")
+    for item in result.skipped:
+        console.print(f"  [yellow]-[/yellow] {escape(item.raw_url)} ({escape(item.reason)})")
+    for item in result.invalid:
+        console.print(f"  [red]x[/red] {escape(item.raw_url)} ({escape(item.reason)})")
+
+
+# ---------------------------------------------------------------------------
+# Q&A Memory Bank commands
+# ---------------------------------------------------------------------------
 
 
 @qa_app.command("list")
@@ -230,6 +273,423 @@ def qa_remove(
     console.print(f"[green]Removed entry matching[/green] {escape(id_or_key)}")
 
 
+# ---------------------------------------------------------------------------
+# SQLite Tracker commands
+# ---------------------------------------------------------------------------
+
+
+@tracker_app.command("list")
+def tracker_list(
+    status: Annotated[str | None, typer.Option("--status", help="Filter by application status.")] = None,
+    company: Annotated[str | None, typer.Option("--company", help="Case-insensitive company substring filter.")] = None,
+    limit: Annotated[int, typer.Option("--limit", min=1, max=500, help="Maximum rows to display.")] = 50,
+    db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
+) -> None:
+    """List tracked applications."""
+    tracker = ApplicationTracker(_resolve_tracker_db_path(db))
+    try:
+        rows = tracker.list_applications(status=status, company=company, limit=limit)
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title=f"Tracked Applications ({len(rows)})", show_lines=True)
+    table.add_column("ID", style="cyan")
+    table.add_column("Status", style="yellow")
+    table.add_column("Company", style="white")
+    table.add_column("Role", style="white")
+    table.add_column("Model", style="dim")
+    table.add_column("Steps", justify="right")
+    table.add_column("Cost", justify="right")
+    table.add_column("Updated", style="dim")
+    if rows:
+        for rec in rows:
+            cost_str = f"${rec.cost_usd:.5f}" if rec.cost_usd is not None else "n/a"
+            table.add_row(
+                str(rec.id),
+                escape(rec.status),
+                escape(rec.company or "-"),
+                escape(rec.role_title or "-"),
+                escape(rec.model or "-"),
+                str(rec.steps) if rec.steps is not None else "-",
+                cost_str,
+                escape(rec.updated_at),
+            )
+    else:
+        table.add_row("-", "(none)", "-", "-", "-", "-", "-", "-")
+    console.print(table)
+
+
+@tracker_app.command("show")
+def tracker_show(
+    app_id: Annotated[int, typer.Argument(help="Application ID to inspect.")],
+    db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
+) -> None:
+    """Show full details for a tracked application."""
+    tracker = ApplicationTracker(_resolve_tracker_db_path(db))
+    rec = tracker.get_application(app_id)
+    if rec is None:
+        console.print(f"[yellow]Application #{app_id} not found.[/yellow]")
+        raise typer.Exit(code=1)
+
+    cost_str = f"${rec.cost_usd:.5f}" if rec.cost_usd is not None else "n/a"
+    lines = [
+        f"[bold]ID:[/bold] #{rec.id}    [bold]Status:[/bold] {escape(rec.status)}",
+        f"[bold]Company:[/bold] {escape(rec.company or '-')}",
+        f"[bold]Role:[/bold] {escape(rec.role_title or '-')}",
+        f"[bold]Location:[/bold] {escape(rec.location or '-')}",
+        f"[bold]Canonical URL:[/bold] {escape(rec.canonical_url)}",
+        f"[bold]Resume:[/bold] {escape(rec.resume_path)}"
+        + (f" ({escape(rec.resume_label)})" if rec.resume_label else ""),
+        f"[bold]Provider / Model:[/bold] {escape(rec.provider or '-')} / {escape(rec.model or '-')}",
+        f"[bold]Steps:[/bold] {rec.steps if rec.steps is not None else '-'}    "
+        f"[bold]Duration:[/bold] {f'{rec.duration_seconds:.1f}s' if rec.duration_seconds is not None else '-'}    "
+        f"[bold]Cost:[/bold] {cost_str}",
+        f"[bold]Tokens:[/bold] in={rec.input_tokens if rec.input_tokens is not None else '-'}, "
+        f"out={rec.output_tokens if rec.output_tokens is not None else '-'}, "
+        f"cache_read={rec.cache_read_tokens if rec.cache_read_tokens is not None else '-'}, "
+        f"req={rec.requests if rec.requests is not None else '-'}",
+        f"[bold]Counts:[/bold] pages={rec.pages_visited or '-'}, filled={rec.filled_count}, "
+        f"flagged={rec.flagged_count}, interventions={rec.intervention_count}",
+        f"[bold]Report Path:[/bold] {escape(rec.report_path or '-')}",
+        f"[bold]Created:[/bold] {escape(rec.created_at)}    [bold]Updated:[/bold] {escape(rec.updated_at)}",
+    ]
+    if rec.job_summary:
+        lines.append(f"[bold]Summary:[/bold] {escape(rec.job_summary)}")
+    memory_hits = json.loads(rec.qa_memory_hits_json or "[]")
+    if memory_hits:
+        lines.append(f"[bold]Q&A Memory Hits:[/bold] {escape(', '.join(memory_hits))}")
+    if rec.notes:
+        lines.append(f"[bold]Notes:[/bold] {escape(rec.notes)}")
+
+    console.print(Panel("\n".join(lines), title=f"Application #{rec.id}", border_style="cyan"))
+
+    flagged = json.loads(rec.flagged_fields_json or "[]")
+    if flagged:
+        f_table = Table(title=f"Flagged Fields ({len(flagged)})", show_lines=True)
+        f_table.add_column("Field", style="yellow")
+        f_table.add_column("Reason", style="white")
+        for item in flagged:
+            f_table.add_row(escape(str(item.get("field_name", ""))), escape(str(item.get("reason", ""))))
+        console.print(f_table)
+
+    tailored = json.loads(rec.tailored_responses_json or "[]")
+    if tailored:
+        t_table = Table(title=f"Tailored Responses ({len(tailored)})", show_lines=True)
+        t_table.add_column("Field", style="cyan")
+        t_table.add_column("Question", style="dim")
+        t_table.add_column("Answer", style="white")
+        t_table.add_column("Sources", style="green")
+        for item in tailored:
+            sources = item.get("grounded_sources") or []
+            t_table.add_row(
+                escape(str(item.get("field_name", ""))),
+                escape(str(item.get("question", ""))),
+                escape(str(item.get("answer", ""))),
+                escape(", ".join(str(s) for s in sources) or "-"),
+            )
+        console.print(t_table)
+
+
+@tracker_app.command("mark")
+def tracker_mark(
+    app_id: Annotated[int, typer.Argument(help="Application ID to update.")],
+    status: Annotated[
+        str,
+        typer.Argument(help=f"New status: {', '.join(sorted(VALID_APPLICATION_STATUSES))}"),
+    ],
+    notes: Annotated[str | None, typer.Option("--notes", help="Optional notes to store on the record.")] = None,
+    db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
+) -> None:
+    """Update the lifecycle status of a tracked application."""
+    tracker = ApplicationTracker(_resolve_tracker_db_path(db))
+    try:
+        updated = tracker.update_status(app_id, status.strip().lower(), notes=notes)  # type: ignore[arg-type]
+    except (ValueError, LookupError) as exc:
+        console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]Updated application #{updated.id} ->[/green] {escape(updated.status)}")
+
+
+@tracker_app.command("stats")
+def tracker_stats(
+    db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
+) -> None:
+    """Show aggregate metrics and status counts across tracked applications."""
+    tracker = ApplicationTracker(_resolve_tracker_db_path(db))
+    stats = tracker.get_stats()
+
+    summary = (
+        f"Total Applications: {stats.total_applications}\n"
+        f"Total Steps: {stats.total_steps}\n"
+        f"Total Tokens: in={stats.total_input_tokens}, out={stats.total_output_tokens}\n"
+        f"Total Known Cost: ${stats.total_cost_usd:.5f} "
+        f"(runs missing cost: {stats.runs_missing_cost})"
+    )
+    console.print(Panel(summary, title="Tracker Statistics", border_style="cyan"))
+
+    table = Table(title="Status Breakdown", show_lines=False)
+    table.add_column("Status", style="yellow")
+    table.add_column("Count", justify="right", style="white")
+    if stats.status_counts:
+        for st, count in stats.status_counts.items():
+            table.add_row(escape(st), str(count))
+    else:
+        table.add_row("(none)", "0")
+    console.print(table)
+
+
+@tracker_app.command("export")
+def tracker_export(
+    out: Annotated[Path, typer.Option("--out", help="Destination CSV file path.")],
+    db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
+) -> None:
+    """Export all tracked applications to a flat CSV file."""
+    tracker = ApplicationTracker(_resolve_tracker_db_path(db))
+    count = tracker.export_csv(out)
+    console.print(f"[green]Exported {count} application(s) to[/green] {escape(str(out))}")
+
+
+# ---------------------------------------------------------------------------
+# Batch Queue commands
+# ---------------------------------------------------------------------------
+
+
+@queue_app.command("add")
+def queue_add(
+    urls: Annotated[list[str], typer.Argument(help="One or more job/internship URLs to enqueue.")],
+    note: Annotated[str, typer.Option("--note", help="Optional note attached to enqueued items.")] = "",
+    force: Annotated[bool, typer.Option("--force", help="Enqueue even if already tracked or finished in queue.")] = False,
+    db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
+) -> None:
+    """Validate, canonicalize, deduplicate, and enqueue one or more application URLs."""
+    tracker = ApplicationTracker(_resolve_tracker_db_path(db))
+    result = tracker.enqueue_urls(urls, note=note, force=force)
+    _render_enqueue_result(result)
+
+
+@queue_app.command("import")
+def queue_import(
+    file_path: Annotated[Path, typer.Argument(help="Text file containing 1 URL per line (# comments allowed).")],
+    note: Annotated[str, typer.Option("--note", help="Optional note attached to imported items.")] = "",
+    force: Annotated[bool, typer.Option("--force", help="Enqueue even if already tracked or finished in queue.")] = False,
+    db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
+) -> None:
+    """Import URLs from a text file (1 URL per line, ignoring blank lines and # comments)."""
+    resolved = file_path.expanduser()
+    if not resolved.exists() or not resolved.is_file():
+        console.print(f"[bold red]File not found:[/bold red] {escape(str(resolved))}")
+        raise typer.Exit(code=1)
+
+    lines = resolved.read_text(encoding="utf-8").splitlines()
+    urls = [line.strip() for line in lines if line.strip() and not line.strip().startswith("#")]
+
+    tracker = ApplicationTracker(_resolve_tracker_db_path(db))
+    result = tracker.enqueue_urls(urls, note=note, force=force)
+    _render_enqueue_result(result)
+
+
+@queue_app.command("list")
+def queue_list(
+    status: Annotated[str | None, typer.Option("--status", help="Filter by queue status.")] = None,
+    db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
+) -> None:
+    """Display queued application URLs."""
+    tracker = ApplicationTracker(_resolve_tracker_db_path(db))
+    try:
+        items = tracker.list_queue(status=status)
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title=f"Application Queue ({len(items)})", show_lines=True)
+    table.add_column("ID", style="cyan")
+    table.add_column("Status", style="yellow")
+    table.add_column("Canonical URL", style="white", overflow="fold", min_width=24)
+    table.add_column("App ID", justify="right")
+    table.add_column("Note", style="dim")
+    table.add_column("Updated", style="dim")
+    if items:
+        for item in items:
+            table.add_row(
+                str(item.id),
+                escape(item.status),
+                escape(item.canonical_url),
+                f"#{item.application_id}" if item.application_id is not None else "-",
+                escape(item.note or "-"),
+                escape(item.updated_at),
+            )
+    else:
+        table.add_row("-", "(empty)", "-", "-", "-", "-")
+    console.print(table)
+
+
+@queue_app.command("remove")
+def queue_remove(
+    queue_id: Annotated[int, typer.Argument(help="Queue item ID to remove.")],
+    db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
+) -> None:
+    """Remove an item from the application queue."""
+    tracker = ApplicationTracker(_resolve_tracker_db_path(db))
+    if not tracker.remove_queue_item(queue_id):
+        console.print(f"[yellow]Queue item #{queue_id} not found.[/yellow]")
+        raise typer.Exit(code=1)
+    console.print(f"[green]Removed queue item #{queue_id}[/green]")
+
+
+@queue_app.command("clear")
+def queue_clear(
+    all_items: Annotated[bool, typer.Option("--all", help="Also remove pending items (asks confirmation unless --yes).")] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip confirmation prompt for --all.")] = False,
+    db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
+) -> None:
+    """Clear completed/skipped/failed items from the queue (or all items with --all)."""
+    if all_items and not yes:
+        confirmed = typer.confirm("Remove ALL queue items including pending ones?", default=False)
+        if not confirmed:
+            console.print("[dim]Cancelled.[/dim]")
+            return
+
+    tracker = ApplicationTracker(_resolve_tracker_db_path(db))
+    removed = tracker.clear_queue(only_done=not all_items)
+    scope_label = "all" if all_items else "completed/skipped/failed"
+    console.print(f"[green]Cleared {removed} {scope_label} queue item(s).[/green]")
+
+
+@queue_app.command("run")
+def queue_run(
+    profile: Annotated[Path | None, typer.Option("--profile", help="Candidate profile JSON path.")] = None,
+    qa_bank: Annotated[Path | None, typer.Option("--qa-bank", help="Q&A bank JSON path.")] = None,
+    db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
+    max_steps: Annotated[int | None, typer.Option("--max-steps", min=1, max=200, help="Override MAX_STEPS per job.")] = None,
+    browser_mode: Annotated[BrowserModeOption | None, typer.Option("--browser-mode", case_sensitive=False, help="chromium or chrome.")] = None,
+    limit: Annotated[int | None, typer.Option("--limit", min=1, help="Process at most N pending queue items.")] = None,
+    no_learn: Annotated[bool, typer.Option("--no-learn", help="Disable post-run Q&A learning prompts.")] = False,
+    no_interactive: Annotated[bool, typer.Option("--no-interactive", help="Disable terminal prompts (ask_human, review pause, pacing).")] = False,
+    no_confirm_status: Annotated[bool, typer.Option("--no-confirm-status", help="Skip post-review application status prompt.")] = False,
+    force: Annotated[bool, typer.Option("--force", help="Ignore pre-run duplicate warnings for tracked URLs.")] = False,
+) -> None:
+    """Process pending queue items strictly sequentially with human review pauses between jobs."""
+    overrides: dict[str, object] = {}
+    if max_steps is not None:
+        overrides["max_steps"] = max_steps
+    if browser_mode is not None:
+        overrides["browser_mode"] = browser_mode.value
+    settings = load_settings(**overrides)
+
+    target_profile = profile if profile is not None else settings.profile_path
+    try:
+        load_profile(target_profile)
+    except (FileNotFoundError, ValueError, ValidationError) as exc:
+        console.print(f"[bold red]Profile validation failed:[/bold red]\n{escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    db_path = db if db is not None else settings.tracker_db_path
+    tracker = ApplicationTracker(db_path)
+
+    from apply_pilot.runner import DuplicateApplicationError, run_application
+
+    interactive = (not no_interactive) and (not settings.headless)
+    learn = (not no_learn) and interactive
+    confirm_status = (not no_confirm_status) and interactive
+
+    processed = 0
+    while True:
+        if limit is not None and processed >= limit:
+            console.print(f"[dim]Reached --limit {limit}. Remaining pending items untouched.[/dim]")
+            break
+
+        item = tracker.next_pending_queue_item()
+        if item is None:
+            console.print("[green]No pending queue items remaining.[/green]")
+            break
+
+        console.print(
+            f"\n[bold cyan]Queue item #{item.id}:[/bold cyan] {escape(item.raw_url)}"
+        )
+        tracker.update_queue_item(item.id, "processing")
+
+        stop_queue = False
+        try:
+            outcome = run_application(
+                url=item.raw_url,
+                profile_path=target_profile,
+                settings=settings,
+                dry_run=True,
+                wait_for_human=interactive,
+                interactive=interactive,
+                learn=learn,
+                qa_bank_path=qa_bank,
+                tracker_db_path=db_path,
+                force=force,
+                confirm_status=confirm_status,
+            )
+        except KeyboardInterrupt:
+            tracker.update_queue_item(item.id, "pending", note="Interrupted; reset to pending")
+            console.print(
+                f"\n[yellow]Interrupted on queue item #{item.id}; reset back to pending.[/yellow]"
+            )
+            raise typer.Exit(code=130) from None
+        except DuplicateApplicationError as exc:
+            tracker.update_queue_item(item.id, "skipped", note=str(exc))
+            console.print(f"[yellow]Skipped queue item #{item.id}:[/yellow] {escape(str(exc))}")
+        except Exception as exc:
+            tracker.update_queue_item(item.id, "failed", note=str(exc)[:500])
+            console.print(f"[bold red]Queue item #{item.id} failed:[/bold red] {escape(str(exc))}")
+        else:
+            status_val = outcome.final_status or outcome.report.status
+            q_status: QueueStatus
+            note_update: str | None = None
+            if status_val == "skipped":
+                q_status = "skipped"
+            elif status_val == "failed":
+                q_status = "failed"
+            elif status_val == "blocked_auth_or_captcha":
+                q_status = "failed"
+                note_update = "blocked_auth_or_captcha"
+                if not interactive:
+                    stop_queue = True
+            else:
+                q_status = "completed"
+            tracker.update_queue_item(
+                item.id,
+                q_status,
+                application_id=outcome.application_id,
+                note=note_update,
+            )
+            console.print(
+                f"[dim]Queue item #{item.id} -> {q_status}"
+                + (f" (app #{outcome.application_id})" if outcome.application_id is not None else "")
+                + "[/dim]"
+            )
+
+        processed += 1
+
+        if stop_queue:
+            console.print(
+                "[yellow]Stopped non-interactive queue after blocked_auth_or_captcha. "
+                "Remaining pending items untouched.[/yellow]"
+            )
+            break
+
+        next_item = tracker.next_pending_queue_item()
+        if next_item is not None and (limit is None or processed < limit) and interactive:
+            try:
+                proceed = input("Proceed to next queued URL? [Y/n]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                console.print("\n[dim]Paused queue. Remaining pending items untouched.[/dim]")
+                break
+            if proceed in ("n", "no"):
+                console.print("[dim]Paused queue. Remaining pending items untouched.[/dim]")
+                break
+
+
+# ---------------------------------------------------------------------------
+# Core commands
+# ---------------------------------------------------------------------------
+
+
 @app.command()
 def validate(
     profile: Annotated[
@@ -240,8 +700,12 @@ def validate(
         Path | None,
         typer.Option("--qa-bank", help="Path to Q&A bank JSON (defaults to QA_BANK_PATH)."),
     ] = None,
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH)."),
+    ] = None,
 ) -> None:
-    """Validate candidate profile JSON, resume PDF path, Q&A bank, and .env config without launching a browser."""
+    """Validate candidate profile, resume PDF, Q&A bank, tracker DB, and .env config without launching Chrome."""
     try:
         settings = load_settings()
     except ValidationError as exc:
@@ -260,13 +724,24 @@ def validate(
     try:
         qa_entries = qa_store.load()
         qa_status = (
-            f"[green]OK[/green] ({target_qa_bank} — {len(qa_entries)} entries)"
+            f"[green]OK[/green] ({escape(str(target_qa_bank))} — {len(qa_entries)} entries)"
             if qa_store.path.exists()
-            else f"[green]OK[/green] ({target_qa_bank} — not created yet, 0 entries)"
+            else f"[green]OK[/green] ({escape(str(target_qa_bank))} — not created yet, 0 entries)"
         )
     except (ValueError, ValidationError) as exc:
         console.print(f"[bold red]Q&A bank validation failed:[/bold red]\n{escape(str(exc))}")
         raise typer.Exit(code=1) from exc
+
+    target_db = db if db is not None else settings.tracker_db_path
+    if target_db.expanduser().exists():
+        try:
+            row_count = ApplicationTracker(target_db).count_applications()
+            db_status = f"[green]OK[/green] ({escape(str(target_db))} — {row_count} rows)"
+        except sqlite3.Error as exc:
+            console.print(f"[bold red]Tracker DB validation failed:[/bold red]\n{escape(str(exc))}")
+            raise typer.Exit(code=1) from exc
+    else:
+        db_status = f"[green]OK[/green] ({escape(str(target_db))} — not created yet, 0 rows)"
 
     env_exists = Path(".env").exists()
     api_key_set = settings.get_api_key() is not None
@@ -289,6 +764,7 @@ def validate(
     )
     table.add_row("Resume PDF", f"[green]OK[/green] ({escape(str(candidate.files.resume_pdf))})")
     table.add_row("QA Bank", qa_status)
+    table.add_row("Tracker DB", db_status)
     table.add_row(
         ".env File",
         "[green]Found[/green]" if env_exists else "[yellow]Not found (using defaults)[/yellow]",
@@ -375,6 +851,10 @@ def test_local(
         Path | None,
         typer.Option("--qa-bank", help="Path to Q&A bank JSON (defaults to QA_BANK_PATH)."),
     ] = None,
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="Optional SQLite DB path to record this local test run (default: disabled)."),
+    ] = None,
     max_steps: Annotated[
         int | None,
         typer.Option("--max-steps", min=1, max=200, help="Override MAX_STEPS for this run."),
@@ -392,6 +872,14 @@ def test_local(
             "--no-learn",
             help="Disable post-run prompts to save new answers into the Q&A memory bank.",
         ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Ignore pre-run duplicate URL warning if --db is specified."),
+    ] = False,
+    no_confirm_status: Annotated[
+        bool,
+        typer.Option("--no-confirm-status", help="Skip post-review application status confirmation prompt."),
     ] = False,
 ) -> None:
     """Serve a local Mock ATS form and run a safe dry-run test with the sample profile and resume."""
@@ -418,10 +906,11 @@ def test_local(
         console.print(f"[bold red]Profile validation failed:[/bold red]\n{escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
-    from apply_pilot.runner import run_application
+    from apply_pilot.runner import DuplicateApplicationError, run_application
 
     interactive = (not no_interactive) and (not settings.headless)
     learn = (not no_learn) and interactive
+    confirm_status = (not no_confirm_status) and interactive
     server, thread, url = _start_mock_ats_server(html_path)
     console.print(f"[green]Serving Mock ATS ({scenario.value}) at[/green] {escape(url)}")
     try:
@@ -433,7 +922,13 @@ def test_local(
             interactive=interactive,
             learn=learn,
             qa_bank_path=qa_bank,
+            tracker_db_path=db,
+            force=force,
+            confirm_status=confirm_status,
         )
+    except DuplicateApplicationError as exc:
+        console.print(f"[yellow]{escape(str(exc))}[/yellow]")
+        raise typer.Exit(code=1) from exc
     except (ValueError, RuntimeError) as exc:
         console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -458,6 +953,18 @@ def apply(
         Path | None,
         typer.Option("--qa-bank", help="Path to Q&A bank JSON (defaults to QA_BANK_PATH)."),
     ] = None,
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH)."),
+    ] = None,
+    no_track: Annotated[
+        bool,
+        typer.Option("--no-track", help="Do not check duplicates or record this run in SQLite."),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Proceed even if this URL is already tracked in SQLite."),
+    ] = False,
     max_steps: Annotated[
         int | None,
         typer.Option("--max-steps", min=1, max=200, help="Override MAX_STEPS for this run."),
@@ -484,6 +991,13 @@ def apply(
             help="Disable post-run prompts to save new answers into the Q&A memory bank.",
         ),
     ] = False,
+    no_confirm_status: Annotated[
+        bool,
+        typer.Option(
+            "--no-confirm-status",
+            help="Skip post-review application status confirmation prompt.",
+        ),
+    ] = False,
 ) -> None:
     """Fill a target application URL using profile facts and stop before final submission."""
     try:
@@ -507,10 +1021,13 @@ def apply(
         console.print(f"[bold red]Profile validation failed:[/bold red]\n{escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
-    from apply_pilot.runner import run_application
+    from apply_pilot.runner import DuplicateApplicationError, run_application
 
     interactive = (not no_interactive) and (not settings.headless)
     learn = (not no_learn) and interactive
+    confirm_status = (not no_confirm_status) and interactive
+    tracker_db = None if no_track else (db if db is not None else settings.tracker_db_path)
+
     try:
         run_application(
             url=validated_url,
@@ -520,7 +1037,13 @@ def apply(
             interactive=interactive,
             learn=learn,
             qa_bank_path=qa_bank,
+            tracker_db_path=tracker_db,
+            force=force,
+            confirm_status=confirm_status,
         )
+    except DuplicateApplicationError as exc:
+        console.print(f"[yellow]{escape(str(exc))}[/yellow]")
+        raise typer.Exit(code=1) from exc
     except (ValueError, RuntimeError) as exc:
         console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc

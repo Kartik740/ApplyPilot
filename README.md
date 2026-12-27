@@ -83,7 +83,28 @@ apply-pilot qa remove earliest_joining_date
 
 All `qa`, `test-local`, and `apply` commands accept `--qa-bank PATH` to target an isolated Q&A bank file. During interactive runs, concrete answers given via `ask_human` (`missing_required_field`) are offered for opt-in saving (`g`=global, `c`=company-only, `n`=no); pass `--no-learn` to skip post-run learning prompts.
 
-### 5. Apply (dry-run form fill) on a target URL
+### 5. Track applications & run sequential batch queues (SQLite)
+
+`apply-pilot apply` automatically deduplicates against `TRACKER_DB_PATH` (`./data/applications.db`), records runs with token/step/cost telemetry, and offers a post-review status prompt (`s`=submitted, `r`=ready_for_review, `k`=skipped, `f`=failed). `test-local` does not write to the default DB unless `--db PATH` is explicitly passed.
+
+```powershell
+# Queue URLs directly or import from a text file (1 URL per line, # comments allowed)
+apply-pilot queue add "https://boards.greenhouse.io/example/jobs/12345"
+apply-pilot queue import .\data\urls.txt
+apply-pilot queue list
+
+# Process pending URLs strictly sequentially with review pauses between jobs
+apply-pilot queue run --profile data/profile.json --limit 5
+
+# Inspect, update, summarize, and export tracked applications
+apply-pilot tracker list
+apply-pilot tracker show 1
+apply-pilot tracker mark 1 submitted --notes "Confirmed email received"
+apply-pilot tracker stats
+apply-pilot tracker export --out .\data\applications_export.csv
+```
+
+### 6. Apply (dry-run form fill) on a target URL
 
 ```powershell
 # Using isolated persistent Chromium profile (default)
@@ -92,8 +113,10 @@ apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --prof
 # Attaching to your open local Chrome browser (Chrome 136+ remote debugging approval required)
 apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --browser-mode chrome
 
-# Non-interactive mode
+# Non-interactive or bypass dedup / tracking
 apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --no-interactive
+apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --no-track
+apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --force --no-confirm-status
 ```
 
 ## Running Unit Tests
@@ -117,24 +140,28 @@ pytest tests/test_schemas.py
 │   ├── config.py        # Pydantic Settings loading .env
 │   ├── schemas.py       # CandidateProfile + ApplicationReport models
 │   ├── llm_factory.py   # ChatGoogle / ChatOpenAI / ChatAnthropic / ChatBrowserUse
-│   ├── prompts.py       # Multi-page, React-safe, JD-tailoring & Q&A prompts
+│   ├── prompts.py       # Multi-page, React-safe, JD-tailoring, IIFE & Q&A prompts
 │   ├── qa_memory.py     # Atomic persistent Q&A memory bank (data/qa_bank.json)
+│   ├── url_utils.py     # Canonical URL normalization & soft-dup helpers
+│   ├── tracker.py       # Stdlib SQLite WAL tracker & sequential batch queue
 │   ├── tools.py         # browser-use 1.0 Tools: ask_human, save_job_context, lookup_qa_memory
-│   ├── runner.py        # Local chromium/chrome runner, login, opt-in learning, report
-│   └── cli.py           # Typer CLI: validate, login, test-local, apply, qa
+│   ├── runner.py        # Local chromium/chrome runner, telemetry, dedup, learning
+│   └── cli.py           # Typer CLI: validate, login, test-local, apply, qa, tracker, queue
 └── tests/
     ├── mock_ats_form.html
     ├── mock_multipage_ats.html
     ├── test_schemas.py
     ├── test_phase2.py
-    └── test_phase3.py
+    ├── test_phase3.py
+    └── test_phase4.py
 ```
 
 ## Roadmap
 
 - **Phase 1 (Complete):** Core repo, strict Pydantic schemas, LLM factory, local browser wrapper, dry-run CLI, structured audit report, single-page Mock ATS test harness.
 - **Phase 2 (Complete):** Persistent portal login flow (`login`), `Browser('chrome')` attachment, interactive `ask_human` escalation tool, multi-page ATS navigation, 4-stage Mock ATS harness.
-- **Phase 3 (Current):** Job description context capture (`save_job_context`), grounded open-ended tailoring, persistent Q&A memory bank (`data/qa_bank.json`) with opt-in learning and `apply-pilot qa` CLI.
+- **Phase 3 (Complete):** Job description context capture (`save_job_context`), grounded open-ended tailoring, persistent Q&A memory bank (`data/qa_bank.json`) with opt-in learning and `apply-pilot qa` CLI.
+- **Phase 4 (Current):** SQLite application tracker (`data/applications.db`), canonical URL deduplication, resumable sequential batch queue (`apply-pilot queue`), CSV export, structured run telemetry (`RunExecutionMeta`).
 - **Phase 3:** Job description extraction, tailored drafting, persistent Q&A memory bank.
 - **Phase 4:** SQLite tracker, deduplication, sequential batch queue.
 - **Phase 5:** Multi-resume routing, rate-limit resilience, artifact archiving.

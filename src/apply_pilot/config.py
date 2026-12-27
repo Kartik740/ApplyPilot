@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     browser_profile_dir: Path = Path("./data/browser_profile")
     profile_path: Path = Path("./data/profile.json")
     qa_bank_path: Path = Path("./data/qa_bank.json")
+    tracker_db_path: Path = Path("./data/applications.db")
 
     @field_validator(
         "google_api_key",

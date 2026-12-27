@@ -5,8 +5,10 @@
 data/profile.json
 data/qa_bank.json
 data/resumes/
+data/resume
 data/browser_profile/
 data/runs/
+data/*.db
 *.db
 *.db-journal
 *.db-wal
