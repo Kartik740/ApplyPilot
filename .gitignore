@@ -1,0 +1,24 @@
+# Secrets and local environment
+.env
+
+# Personal candidate data & local artifacts (never commit)
+data/profile.json
+data/resumes/
+data/browser_profile/
+data/runs/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Python environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/

@@ -1,0 +1,80 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Length 1423 >>
+stream
+BT
+/F1 18 Tf
+50 750 Td
+(Aarav Sharma) Tj
+/F1 10 Tf
+0 -20 Td
+(Bengaluru, Karnataka, India | aarav.sharma.example@example.com | +91-9876543210) Tj
+0 -15 Td
+(GitHub: github.com/aarav-sharma-example | LinkedIn: linkedin.com/in/aarav-sharma-example) Tj
+0 -15 Td
+0 -10 Td
+(EDUCATION) Tj
+0 -15 Td
+(National Institute of Technology Karnataka - B.Tech, Computer Science \\(2023 - 2027\\)) Tj
+0 -15 Td
+(GPA: 8.75 / 10.0) Tj
+0 -15 Td
+0 -10 Td
+(EXPERIENCE) Tj
+0 -15 Td
+(Software Engineering Intern, Acme Cloud Labs \\(May 2025 - Jul 2025\\)) Tj
+0 -15 Td
+(- Built a Python FastAPI log-ingestion microservice processing 12k events/min.) Tj
+0 -15 Td
+(- Added automated pytest integration suites and reduced CI flakiness by 35%.) Tj
+0 -15 Td
+(- Containerized local dev workflows with Docker Compose and documented REST APIs.) Tj
+0 -15 Td
+0 -10 Td
+(PROJECTS) Tj
+0 -15 Td
+(QueryPulse \\(Python, FastAPI, PostgreSQL, React, Docker\\)) Tj
+0 -15 Td
+(- SQL query observability dashboard analyzing slow-query logs and EXPLAIN ANALYZE plans.) Tj
+0 -15 Td
+(CampusTransit Live \\(TypeScript, Next.js, WebSockets, Redis\\)) Tj
+0 -15 Td
+(- Real-time campus shuttle ETA tracker using WebSockets and Redis geospatial indexing.) Tj
+0 -15 Td
+0 -10 Td
+(SKILLS) Tj
+0 -15 Td
+(Python, TypeScript, SQL, FastAPI, React, PostgreSQL, Docker, Git, Linux, Pytest) Tj
+0 -15 Td
+0 -10 Td
+([PLACEHOLDER DUMMY RESUME FOR APPLYPILOT PHASE 1 LOCAL TESTING]) Tj
+0 -15 Td
+ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000247 00000 n 
+0000000317 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1792
+%%EOF

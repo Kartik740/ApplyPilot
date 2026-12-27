@@ -1,0 +1,224 @@
+"""Typer CLI for ApplyPilot."""
+
+from __future__ import annotations
+
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from pydantic import ValidationError
+from rich.console import Console
+from rich.table import Table
+
+from apply_pilot.config import load_settings
+from apply_pilot.schemas import load_profile
+
+app = typer.Typer(
+    name="apply-pilot",
+    help="Local-first human-in-the-loop AI job and internship application filling agent.",
+    no_args_is_help=True,
+    add_completion=False,
+)
+
+console = Console()
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _make_single_file_handler(html_bytes: bytes) -> type[BaseHTTPRequestHandler]:
+    class MockATSHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path in ("/", "/mock_ats_form.html"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    return MockATSHandler
+
+
+def _start_mock_ats_server(html_path: Path) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+    html_bytes = html_path.read_bytes()
+    handler = _make_single_file_handler(html_bytes)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    host, port = server.server_address
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, f"http://{host}:{port}/"
+
+
+@app.command()
+def validate(
+    profile: Annotated[
+        Path | None,
+        typer.Option("--profile", help="Path to candidate profile JSON file."),
+    ] = None,
+) -> None:
+    """Validate candidate profile JSON, resume PDF path, and .env configuration without launching a browser."""
+    try:
+        settings = load_settings()
+    except ValidationError as exc:
+        console.print(f"[bold red]Configuration validation failed:[/bold red]\n{exc}")
+        raise typer.Exit(code=1) from exc
+
+    target_profile = profile if profile is not None else settings.profile_path
+    try:
+        candidate = load_profile(target_profile)
+    except (FileNotFoundError, ValueError, ValidationError) as exc:
+        console.print(f"[bold red]Profile validation failed:[/bold red]\n{exc}")
+        raise typer.Exit(code=1) from exc
+
+    env_exists = Path(".env").exists()
+    api_key_set = settings.get_api_key() is not None
+    key_env = settings.api_key_env_var()
+
+    table = Table(title="ApplyPilot Validation Report", show_lines=False)
+    table.add_column("Check", style="cyan")
+    table.add_column("Status", style="white")
+
+    table.add_row("Profile JSON", f"[green]OK[/green] ({target_profile.resolve()})")
+    table.add_row(
+        "Candidate",
+        f"{candidate.personal.full_name} <{candidate.personal.email}>",
+    )
+    table.add_row(
+        "Profile Sections",
+        f"edu={len(candidate.education)}, exp={len(candidate.experience)}, "
+        f"projects={len(candidate.projects)}, skills={len(candidate.skills)}, "
+        f"custom_qa={len(candidate.custom_qa)}",
+    )
+    table.add_row("Resume PDF", f"[green]OK[/green] ({candidate.files.resume_pdf})")
+    table.add_row(
+        ".env File",
+        "[green]Found[/green]" if env_exists else "[yellow]Not found (using defaults)[/yellow]",
+    )
+    table.add_row("LLM Provider / Model", f"{settings.llm_provider} / {settings.llm_model}")
+    table.add_row(
+        f"API Key ({key_env})",
+        "[green]Configured[/green]"
+        if api_key_set
+        else "[yellow]Not set (required for test-local / apply)[/yellow]",
+    )
+    table.add_row(
+        "Telemetry Disabled",
+        "[green]Yes[/green]" if not settings.anonymized_telemetry else "[yellow]No[/yellow]",
+    )
+    table.add_row(
+        "Runtime Flags",
+        f"max_steps={settings.max_steps}, headless={settings.headless}, enable_judge={settings.enable_judge}",
+    )
+    table.add_row("Browser Profile Dir", str(settings.browser_profile_dir))
+
+    console.print(table)
+    console.print("[bold green]Validation passed.[/bold green]")
+    if not api_key_set:
+        console.print(
+            f"[dim]Next step: Copy .env.example to .env and set {key_env} before running `apply-pilot test-local`.[/dim]"
+        )
+
+
+@app.command("test-local")
+def test_local(
+    profile: Annotated[
+        Path | None,
+        typer.Option("--profile", help="Profile JSON path (defaults to data/profile.example.json)."),
+    ] = None,
+    max_steps: Annotated[
+        int | None,
+        typer.Option("--max-steps", min=1, max=200, help="Override MAX_STEPS for this run."),
+    ] = None,
+) -> None:
+    """Serve tests/mock_ats_form.html locally and run a safe dry-run test with the sample profile and resume."""
+    overrides: dict[str, object] = {}
+    if max_steps is not None:
+        overrides["max_steps"] = max_steps
+    settings = load_settings(**overrides)
+
+    html_path = REPO_ROOT / "tests" / "mock_ats_form.html"
+    if not html_path.exists():
+        console.print(f"[bold red]Mock ATS form not found:[/bold red] {html_path}")
+        raise typer.Exit(code=1)
+
+    target_profile = profile if profile is not None else (REPO_ROOT / "data" / "profile.example.json")
+
+    # Pre-validate before spinning up the local HTTP server or importing browser-use runner.
+    try:
+        load_profile(target_profile)
+    except (FileNotFoundError, ValueError, ValidationError) as exc:
+        console.print(f"[bold red]Profile validation failed:[/bold red]\n{exc}")
+        raise typer.Exit(code=1) from exc
+
+    from apply_pilot.runner import run_application
+
+    server, thread, url = _start_mock_ats_server(html_path)
+    console.print(f"[green]Serving Mock ATS form at[/green] {url}")
+    try:
+        run_application(
+            url=url,
+            profile_path=target_profile,
+            settings=settings,
+            dry_run=True,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+        console.print("[dim]Local Mock ATS server stopped.[/dim]")
+
+
+@app.command()
+def apply(
+    url: Annotated[
+        str,
+        typer.Option("--url", help="Target job/internship application URL."),
+    ],
+    profile: Annotated[
+        Path | None,
+        typer.Option("--profile", help="Path to candidate profile JSON (defaults to PROFILE_PATH)."),
+    ] = None,
+    max_steps: Annotated[
+        int | None,
+        typer.Option("--max-steps", min=1, max=200, help="Override MAX_STEPS for this run."),
+    ] = None,
+) -> None:
+    """Fill a target application URL using profile facts and stop before final submission."""
+    overrides: dict[str, object] = {}
+    if max_steps is not None:
+        overrides["max_steps"] = max_steps
+    settings = load_settings(**overrides)
+
+    target_profile = profile if profile is not None else settings.profile_path
+
+    try:
+        load_profile(target_profile)
+    except (FileNotFoundError, ValueError, ValidationError) as exc:
+        console.print(f"[bold red]Profile validation failed:[/bold red]\n{exc}")
+        raise typer.Exit(code=1) from exc
+
+    from apply_pilot.runner import run_application
+
+    try:
+        run_application(
+            url=url,
+            profile_path=target_profile,
+            settings=settings,
+            dry_run=True,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+if __name__ == "__main__":
+    app()
