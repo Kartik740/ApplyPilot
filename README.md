@@ -104,20 +104,34 @@ apply-pilot tracker stats
 apply-pilot tracker export --out .\data\applications_export.csv
 ```
 
-### 6. Apply (dry-run form fill) on a target URL
+### 6. Onboard your personal profile & multi-resume routing
+
+```powershell
+# Create gitignored data/profile.json from the template
+apply-pilot profile init
+
+# Inspect default resume and configured JD-routed resume variants
+apply-pilot profile resumes --profile data/profile.example.json
+```
+
+Configure optional resume variants under `files.resumes` in `data/profile.json` (each with `path`, `tags`, `description`, and at most one `default: true`). ApplyPilot routes automatically after `save_job_context(...)`, or lock one manually with `--resume <LABEL>`.
+
+### 7. Apply (dry-run form fill) on a target URL
 
 ```powershell
 # Using isolated persistent Chromium profile (default)
 apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --profile data/profile.json --max-steps 40
 
-# Attaching to your open local Chrome browser (Chrome 136+ remote debugging approval required)
-apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --browser-mode chrome
+# Override resume variant or browser mode
+apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --resume ml_ai --browser-mode chrome
 
 # Non-interactive or bypass dedup / tracking
 apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --no-interactive
 apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --no-track
 apply-pilot apply --url "https://boards.greenhouse.io/example/jobs/12345" --force --no-confirm-status
 ```
+
+Rate-limit resilience settings in `.env`: `LLM_MAX_RETRIES`, `LLM_RETRY_BASE_DELAY_SEC`, `LLM_MAX_RETRY_WAIT_SEC`, `LLM_MIN_REQUEST_INTERVAL_SEC`, and optional `LLM_FALLBACK_MODEL`. Every run that takes at least 1 browser step also archives a deterministic `final_review.png` screenshot inside `data/runs/<timestamp>/`.
 
 ## Running Unit Tests
 
@@ -140,20 +154,24 @@ pytest tests/test_schemas.py
 │   ├── config.py        # Pydantic Settings loading .env
 │   ├── schemas.py       # CandidateProfile + ApplicationReport models
 │   ├── llm_factory.py   # ChatGoogle / ChatOpenAI / ChatAnthropic / ChatBrowserUse
-│   ├── prompts.py       # Multi-page, React-safe, JD-tailoring, IIFE & Q&A prompts
-│   ├── qa_memory.py     # Atomic persistent Q&A memory bank (data/qa_bank.json)
-│   ├── url_utils.py     # Canonical URL normalization & soft-dup helpers
-│   ├── tracker.py       # Stdlib SQLite WAL tracker & sequential batch queue
-│   ├── tools.py         # browser-use 1.0 Tools: ask_human, save_job_context, lookup_qa_memory
-│   ├── runner.py        # Local chromium/chrome runner, telemetry, dedup, learning
-│   └── cli.py           # Typer CLI: validate, login, test-local, apply, qa, tracker, queue
+│   ├── llm_resilience.py # Pacing, retry/backoff, retryDelay parsing, fallback model
+│   ├── llm_factory.py    # Resilience-wrapped ChatGoogle/OpenAI/Anthropic/BrowserUse
+│   ├── resume_router.py  # Deterministic JD-based multi-resume selector
+│   ├── prompts.py        # Multi-page, React-safe, JD-tailoring, IIFE & Q&A prompts
+│   ├── qa_memory.py      # Atomic persistent Q&A memory bank (data/qa_bank.json)
+│   ├── url_utils.py      # Canonical URL normalization & soft-dup helpers
+│   ├── tracker.py        # Stdlib SQLite WAL tracker, migrations & batch queue
+│   ├── tools.py          # browser-use 1.0 Tools: ask_human, save_job_context, lookup_qa_memory
+│   ├── runner.py         # Local chromium/chrome runner, screenshots, dedup, learning
+│   └── cli.py            # Typer CLI: validate, login, profile, test-local, apply, qa, tracker, queue
 └── tests/
     ├── mock_ats_form.html
     ├── mock_multipage_ats.html
     ├── test_schemas.py
     ├── test_phase2.py
     ├── test_phase3.py
-    └── test_phase4.py
+    ├── test_phase4.py
+    └── test_phase5.py
 ```
 
 ## Roadmap
@@ -161,7 +179,8 @@ pytest tests/test_schemas.py
 - **Phase 1 (Complete):** Core repo, strict Pydantic schemas, LLM factory, local browser wrapper, dry-run CLI, structured audit report, single-page Mock ATS test harness.
 - **Phase 2 (Complete):** Persistent portal login flow (`login`), `Browser('chrome')` attachment, interactive `ask_human` escalation tool, multi-page ATS navigation, 4-stage Mock ATS harness.
 - **Phase 3 (Complete):** Job description context capture (`save_job_context`), grounded open-ended tailoring, persistent Q&A memory bank (`data/qa_bank.json`) with opt-in learning and `apply-pilot qa` CLI.
-- **Phase 4 (Current):** SQLite application tracker (`data/applications.db`), canonical URL deduplication, resumable sequential batch queue (`apply-pilot queue`), CSV export, structured run telemetry (`RunExecutionMeta`).
+- **Phase 4 (Complete):** SQLite application tracker (`data/applications.db`), canonical URL deduplication, resumable sequential batch queue (`apply-pilot queue`), CSV export, structured run telemetry (`RunExecutionMeta`).
+- **Phase 5 (Complete):** Multi-resume routing (`resume_router.py`), rate-limit resilience & fallback model (`llm_resilience.py`), deterministic pre-submit screenshot archiving (`final_review.png`), idempotent SQLite migration, and `apply-pilot profile` onboarding.
 - **Phase 3:** Job description extraction, tailored drafting, persistent Q&A memory bank.
 - **Phase 4:** SQLite tracker, deduplication, sequential batch queue.
 - **Phase 5:** Multi-resume routing, rate-limit resilience, artifact archiving.

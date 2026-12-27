@@ -69,7 +69,21 @@
     "availability": "Available for a 10-12 week internship starting May 2027"
   },
   "files": {
-    "resume_pdf": "data/sample_resume.pdf"
+    "resume_pdf": "data/sample_resume.pdf",
+    "resumes": {
+      "backend_infra": {
+        "path": "data/sample_resume.pdf",
+        "tags": ["backend", "python", "fastapi", "postgresql", "sql", "docker", "infrastructure"],
+        "description": "Backend APIs, SQL observability, and containerized infrastructure focus.",
+        "default": true
+      },
+      "ml_ai": {
+        "path": "data/sample_resume_ml.pdf",
+        "tags": ["ml", "ai", "machine learning", "deep learning", "pytorch", "nlp", "llm", "data science"],
+        "description": "Machine learning, AI engineering, and data modeling focus.",
+        "default": false
+      }
+    }
   },
   "custom_qa": {
     "how_did_you_hear_about_us": "Company careers page",

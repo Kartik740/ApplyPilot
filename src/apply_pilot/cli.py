@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import threading
 from enum import Enum
@@ -19,6 +20,7 @@ from rich.table import Table
 
 from apply_pilot.config import load_settings
 from apply_pilot.qa_memory import QAMemoryStore, normalize_company
+from apply_pilot.resume_router import select_best_resume
 from apply_pilot.schemas import load_profile, validate_http_url
 from apply_pilot.tracker import (
     VALID_APPLICATION_STATUSES,
@@ -49,10 +51,16 @@ queue_app = typer.Typer(
     help="Manage and sequentially run the application URL queue.",
     no_args_is_help=True,
 )
+profile_app = typer.Typer(
+    name="profile",
+    help="Initialize and inspect candidate profile & resume variants.",
+    no_args_is_help=True,
+)
 
 app.add_typer(qa_app, name="qa")
 app.add_typer(tracker_app, name="tracker")
 app.add_typer(queue_app, name="queue")
+app.add_typer(profile_app, name="profile")
 
 console = Console()
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -147,6 +155,103 @@ def _render_enqueue_result(result: EnqueueResult) -> None:
         console.print(f"  [yellow]-[/yellow] {escape(item.raw_url)} ({escape(item.reason)})")
     for item in result.invalid:
         console.print(f"  [red]x[/red] {escape(item.raw_url)} ({escape(item.reason)})")
+
+
+def _format_updated_short(iso_ts: str) -> str:
+    """Format ISO-8601 UTC timestamp compactly as 'YYYY-MM-DD'."""
+    if len(iso_ts) >= 10:
+        return iso_ts[:10]
+    return iso_ts
+
+
+# ---------------------------------------------------------------------------
+# Profile onboarding commands
+# ---------------------------------------------------------------------------
+
+
+@profile_app.command("init")
+def profile_init(
+    out: Annotated[
+        Path,
+        typer.Option("--out", help="Destination path for your personal profile JSON."),
+    ] = Path("data/profile.json"),
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Overwrite an existing profile JSON file."),
+    ] = False,
+) -> None:
+    """Copy data/profile.example.json to a local gitignored profile file and show setup checklist."""
+    template = REPO_ROOT / "data" / "profile.example.json"
+    if not template.exists():
+        console.print(f"[bold red]Template not found:[/bold red] {escape(str(template))}")
+        raise typer.Exit(code=1)
+
+    target = out.expanduser()
+    if target.exists() and not force:
+        console.print(
+            f"[bold red]Refusing to overwrite existing file:[/bold red] {escape(str(target))}\n"
+            "Pass --force to overwrite it."
+        )
+        raise typer.Exit(code=1)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(template, target)
+
+    checklist = (
+        f"Created {escape(str(target))} from template.\n\n"
+        "Personalize these sections before applying:\n"
+        "  • personal: name, email, phone, city/state/country, LinkedIn/GitHub/portfolio URLs\n"
+        "  • education: institution, degree, major, start/graduation years, GPA & scale\n"
+        "  • experience & projects: verified roles, dates, tech stacks, highlights, URLs\n"
+        "  • skills & work_authorization: authorization, sponsorship, relocation, availability\n"
+        "  • files.resume_pdf & files.resumes: point to your real PDFs (under data/resumes/)\n"
+        "  • custom_qa: reusable standard answers\n\n"
+        f"Next step: Run `apply-pilot validate --profile {escape(str(target))}`"
+    )
+    console.print(Panel(checklist, title="Profile Initialized", border_style="green"))
+
+
+@profile_app.command("resumes")
+def profile_resumes(
+    profile: Annotated[
+        Path | None,
+        typer.Option("--profile", help="Profile JSON path (defaults to PROFILE_PATH)."),
+    ] = None,
+) -> None:
+    """List the default resume and all configured multi-resume routing variants."""
+    settings = load_settings()
+    target_profile = profile if profile is not None else settings.profile_path
+    try:
+        candidate = load_profile(target_profile)
+    except (FileNotFoundError, ValueError, ValidationError) as exc:
+        console.print(f"[bold red]Profile validation failed:[/bold red]\n{escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title=f"Configured Resumes ({escape(str(target_profile))})", show_lines=True)
+    table.add_column("Label", style="cyan", no_wrap=True)
+    table.add_column("Default", style="magenta", no_wrap=True)
+    table.add_column("Tags", style="white")
+    table.add_column("Path", style="dim", overflow="fold")
+    table.add_column("Exists", style="green", no_wrap=True)
+
+    has_explicit_default = any(v.default for v in candidate.files.resumes.values())
+    default_pdf = candidate.files.resume_pdf
+    table.add_row(
+        "default",
+        "no" if has_explicit_default else "yes",
+        "-",
+        escape(str(default_pdf)),
+        "yes" if default_pdf.exists() else "no",
+    )
+    for label, var in candidate.files.resumes.items():
+        table.add_row(
+            escape(label),
+            "yes" if var.default else "no",
+            escape(", ".join(var.tags) or "-"),
+            escape(str(var.path)),
+            "yes" if var.path.exists() else "no",
+        )
+    console.print(table)
 
 
 # ---------------------------------------------------------------------------
@@ -293,15 +398,14 @@ def tracker_list(
         console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
-    table = Table(title=f"Tracked Applications ({len(rows)})", show_lines=True)
-    table.add_column("ID", style="cyan")
-    table.add_column("Status", style="yellow")
-    table.add_column("Company", style="white")
-    table.add_column("Role", style="white")
-    table.add_column("Model", style="dim")
-    table.add_column("Steps", justify="right")
-    table.add_column("Cost", justify="right")
-    table.add_column("Updated", style="dim")
+    table = Table(title=f"Tracked Applications ({len(rows)})", show_lines=True, padding=(0, 0))
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("Status", style="yellow", width=9, overflow="fold")
+    table.add_column("Company", style="white", min_width=14)
+    table.add_column("Role", style="white", min_width=18)
+    table.add_column("Resume", style="magenta", max_width=8, overflow="ellipsis")
+    table.add_column("Cost", justify="right", no_wrap=True)
+    table.add_column("Updated", style="dim", width=10, no_wrap=True)
     if rows:
         for rec in rows:
             cost_str = f"${rec.cost_usd:.5f}" if rec.cost_usd is not None else "n/a"
@@ -310,13 +414,12 @@ def tracker_list(
                 escape(rec.status),
                 escape(rec.company or "-"),
                 escape(rec.role_title or "-"),
-                escape(rec.model or "-"),
-                str(rec.steps) if rec.steps is not None else "-",
+                escape(rec.resume_label or "default"),
                 cost_str,
-                escape(rec.updated_at),
+                escape(_format_updated_short(rec.updated_at)),
             )
     else:
-        table.add_row("-", "(none)", "-", "-", "-", "-", "-", "-")
+        table.add_row("-", "(none)", "-", "-", "-", "-", "-")
     console.print(table)
 
 
@@ -341,6 +444,7 @@ def tracker_show(
         f"[bold]Canonical URL:[/bold] {escape(rec.canonical_url)}",
         f"[bold]Resume:[/bold] {escape(rec.resume_path)}"
         + (f" ({escape(rec.resume_label)})" if rec.resume_label else ""),
+        f"[bold]Resume Label:[/bold] {escape(rec.resume_label or 'default')}",
         f"[bold]Provider / Model:[/bold] {escape(rec.provider or '-')} / {escape(rec.model or '-')}",
         f"[bold]Steps:[/bold] {rec.steps if rec.steps is not None else '-'}    "
         f"[bold]Duration:[/bold] {f'{rec.duration_seconds:.1f}s' if rec.duration_seconds is not None else '-'}    "
@@ -352,8 +456,14 @@ def tracker_show(
         f"[bold]Counts:[/bold] pages={rec.pages_visited or '-'}, filled={rec.filled_count}, "
         f"flagged={rec.flagged_count}, interventions={rec.intervention_count}",
         f"[bold]Report Path:[/bold] {escape(rec.report_path or '-')}",
+        f"[bold]Screenshot Path:[/bold] {escape(rec.screenshot_path or '-')}",
         f"[bold]Created:[/bold] {escape(rec.created_at)}    [bold]Updated:[/bold] {escape(rec.updated_at)}",
     ]
+    if rec.retry_count > 0 or rec.fallback_used:
+        lines.append(
+            f"[bold]Retries / Fallback:[/bold] retries={rec.retry_count}, "
+            f"fallback_used={'yes' if rec.fallback_used else 'no'}"
+        )
     if rec.job_summary:
         lines.append(f"[bold]Summary:[/bold] {escape(rec.job_summary)}")
     memory_hits = json.loads(rec.qa_memory_hits_json or "[]")
@@ -562,6 +672,7 @@ def queue_run(
     profile: Annotated[Path | None, typer.Option("--profile", help="Candidate profile JSON path.")] = None,
     qa_bank: Annotated[Path | None, typer.Option("--qa-bank", help="Q&A bank JSON path.")] = None,
     db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
+    resume: Annotated[str | None, typer.Option("--resume", help="Explicit resume variant label override.")] = None,
     max_steps: Annotated[int | None, typer.Option("--max-steps", min=1, max=200, help="Override MAX_STEPS per job.")] = None,
     browser_mode: Annotated[BrowserModeOption | None, typer.Option("--browser-mode", case_sensitive=False, help="chromium or chrome.")] = None,
     limit: Annotated[int | None, typer.Option("--limit", min=1, help="Process at most N pending queue items.")] = None,
@@ -580,9 +691,11 @@ def queue_run(
 
     target_profile = profile if profile is not None else settings.profile_path
     try:
-        load_profile(target_profile)
+        candidate = load_profile(target_profile)
+        if resume is not None:
+            select_best_resume(candidate, explicit_label=resume)
     except (FileNotFoundError, ValueError, ValidationError) as exc:
-        console.print(f"[bold red]Profile validation failed:[/bold red]\n{escape(str(exc))}")
+        console.print(f"[bold red]Validation failed:[/bold red]\n{escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
     db_path = db if db is not None else settings.tracker_db_path
@@ -624,6 +737,7 @@ def queue_run(
                 tracker_db_path=db_path,
                 force=force,
                 confirm_status=confirm_status,
+                resume_label=resume,
             )
         except KeyboardInterrupt:
             tracker.update_queue_item(item.id, "pending", note="Interrupted; reset to pending")
@@ -700,6 +814,10 @@ def validate(
         Path | None,
         typer.Option("--qa-bank", help="Path to Q&A bank JSON (defaults to QA_BANK_PATH)."),
     ] = None,
+    resume: Annotated[
+        str | None,
+        typer.Option("--resume", help="Explicit resume variant label override."),
+    ] = None,
     db: Annotated[
         Path | None,
         typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH)."),
@@ -763,6 +881,13 @@ def validate(
         f"custom_qa={len(candidate.custom_qa)}",
     )
     table.add_row("Resume PDF", f"[green]OK[/green] ({escape(str(candidate.files.resume_pdf))})")
+    if candidate.files.resumes:
+        variants_desc = ", ".join(
+            f"{lbl}{'*' if var.default else ''}" for lbl, var in candidate.files.resumes.items()
+        )
+        table.add_row("Resume Variants", escape(f"{len(candidate.files.resumes)} ({variants_desc})"))
+    else:
+        table.add_row("Resume Variants", "single default resume")
     table.add_row("QA Bank", qa_status)
     table.add_row("Tracker DB", db_status)
     table.add_row(
@@ -770,6 +895,15 @@ def validate(
         "[green]Found[/green]" if env_exists else "[yellow]Not found (using defaults)[/yellow]",
     )
     table.add_row("LLM Provider / Model", f"{settings.llm_provider} / {settings.llm_model}")
+    table.add_row(
+        "LLM Resilience",
+        escape(
+            f"retries={settings.llm_max_retries}, base={settings.llm_retry_base_delay_sec}s, "
+            f"max_wait={settings.llm_max_retry_wait_sec}s, "
+            f"min_interval={settings.llm_min_request_interval_sec}s, "
+            f"fallback={settings.llm_fallback_model or 'none'}"
+        ),
+    )
     table.add_row(
         f"API Key ({key_env})",
         "[green]Configured[/green]"
@@ -849,11 +983,15 @@ def test_local(
     ] = None,
     qa_bank: Annotated[
         Path | None,
-        typer.Option("--qa-bank", help="Path to Q&A bank JSON (defaults to QA_BANK_PATH)."),
+        typer.Option("--qa-bank", help="Optional Q&A bank JSON path (omitted = isolated, never touches data/qa_bank.json)."),
     ] = None,
     db: Annotated[
         Path | None,
         typer.Option("--db", help="Optional SQLite DB path to record this local test run (default: disabled)."),
+    ] = None,
+    resume: Annotated[
+        str | None,
+        typer.Option("--resume", help="Explicit resume variant label override."),
     ] = None,
     max_steps: Annotated[
         int | None,
@@ -901,15 +1039,18 @@ def test_local(
     target_profile = profile if profile is not None else (REPO_ROOT / "data" / "profile.example.json")
 
     try:
-        load_profile(target_profile)
+        candidate = load_profile(target_profile)
+        if resume is not None:
+            select_best_resume(candidate, explicit_label=resume)
     except (FileNotFoundError, ValueError, ValidationError) as exc:
-        console.print(f"[bold red]Profile validation failed:[/bold red]\n{escape(str(exc))}")
+        console.print(f"[bold red]Validation failed:[/bold red]\n{escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
     from apply_pilot.runner import DuplicateApplicationError, run_application
 
     interactive = (not no_interactive) and (not settings.headless)
-    learn = (not no_learn) and interactive
+    isolate_qa = qa_bank is None
+    learn = (not no_learn) and interactive and (not isolate_qa)
     confirm_status = (not no_confirm_status) and interactive
     server, thread, url = _start_mock_ats_server(html_path)
     console.print(f"[green]Serving Mock ATS ({scenario.value}) at[/green] {escape(url)}")
@@ -922,9 +1063,11 @@ def test_local(
             interactive=interactive,
             learn=learn,
             qa_bank_path=qa_bank,
+            isolate_qa_bank=isolate_qa,
             tracker_db_path=db,
             force=force,
             confirm_status=confirm_status,
+            resume_label=resume,
         )
     except DuplicateApplicationError as exc:
         console.print(f"[yellow]{escape(str(exc))}[/yellow]")
@@ -952,6 +1095,10 @@ def apply(
     qa_bank: Annotated[
         Path | None,
         typer.Option("--qa-bank", help="Path to Q&A bank JSON (defaults to QA_BANK_PATH)."),
+    ] = None,
+    resume: Annotated[
+        str | None,
+        typer.Option("--resume", help="Explicit resume variant label override."),
     ] = None,
     db: Annotated[
         Path | None,
@@ -1016,9 +1163,11 @@ def apply(
     target_profile = profile if profile is not None else settings.profile_path
 
     try:
-        load_profile(target_profile)
+        candidate = load_profile(target_profile)
+        if resume is not None:
+            select_best_resume(candidate, explicit_label=resume)
     except (FileNotFoundError, ValueError, ValidationError) as exc:
-        console.print(f"[bold red]Profile validation failed:[/bold red]\n{escape(str(exc))}")
+        console.print(f"[bold red]Validation failed:[/bold red]\n{escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
     from apply_pilot.runner import DuplicateApplicationError, run_application
@@ -1040,6 +1189,7 @@ def apply(
             tracker_db_path=tracker_db,
             force=force,
             confirm_status=confirm_status,
+            resume_label=resume,
         )
     except DuplicateApplicationError as exc:
         console.print(f"[yellow]{escape(str(exc))}[/yellow]")

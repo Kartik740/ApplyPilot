@@ -19,6 +19,27 @@ from pydantic import (
 )
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_RESUME_LABEL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _resolve_and_validate_pdf(value: Path, info: ValidationInfo) -> Path:
+    expanded = value.expanduser()
+    if expanded.is_absolute():
+        resolved = expanded.resolve()
+    else:
+        candidate = expanded.resolve()
+        if not candidate.exists() and info.context and "base_dir" in info.context:
+            base_dir = Path(info.context["base_dir"])
+            alt = (base_dir / expanded).resolve()
+            resolved = alt if alt.exists() else candidate
+        else:
+            resolved = candidate
+
+    if not resolved.exists() or not resolved.is_file():
+        raise ValueError(f"Resume PDF not found at resolved path: {resolved}")
+    if resolved.suffix.lower() != ".pdf":
+        raise ValueError(f"Resume file must be a .pdf file, got: {resolved.name}")
+    return resolved
 
 
 class _StrictModel(BaseModel):
@@ -88,29 +109,49 @@ class WorkAuthorization(_StrictModel):
     availability: str = Field(min_length=1)
 
 
+class ResumeVariant(_StrictModel):
+    """Named resume PDF variant used by multi-resume JD routing."""
+
+    path: Path
+    tags: list[str] = Field(default_factory=list)
+    description: str = ""
+    default: bool = False
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: Path, info: ValidationInfo) -> Path:
+        return _resolve_and_validate_pdf(value, info)
+
+
 class CandidateFiles(_StrictModel):
     resume_pdf: Path
+    resumes: dict[str, ResumeVariant] = Field(default_factory=dict)
 
     @field_validator("resume_pdf")
     @classmethod
     def _validate_resume_pdf(cls, value: Path, info: ValidationInfo) -> Path:
-        expanded = value.expanduser()
-        if expanded.is_absolute():
-            resolved = expanded.resolve()
-        else:
-            candidate = expanded.resolve()
-            if not candidate.exists() and info.context and "base_dir" in info.context:
-                base_dir = Path(info.context["base_dir"])
-                alt = (base_dir / expanded).resolve()
-                resolved = alt if alt.exists() else candidate
-            else:
-                resolved = candidate
+        return _resolve_and_validate_pdf(value, info)
 
-        if not resolved.exists() or not resolved.is_file():
-            raise ValueError(f"Resume PDF not found at resolved path: {resolved}")
-        if resolved.suffix.lower() != ".pdf":
-            raise ValueError(f"Resume file must be a .pdf file, got: {resolved.name}")
-        return resolved
+    @field_validator("resumes")
+    @classmethod
+    def _validate_resumes(cls, value: dict[str, ResumeVariant]) -> dict[str, ResumeVariant]:
+        normalized: dict[str, ResumeVariant] = {}
+        defaults: list[str] = []
+        for raw_label, variant in value.items():
+            label = raw_label.strip()
+            if not label or not _RESUME_LABEL_RE.fullmatch(label):
+                raise ValueError(
+                    f"Invalid resume variant label {raw_label!r}: "
+                    "use non-empty letters, digits, underscores, or hyphens."
+                )
+            if variant.default:
+                defaults.append(label)
+            normalized[label] = variant
+        if len(defaults) > 1:
+            raise ValueError(
+                f"At most one resume variant may set default=true; found: {', '.join(defaults)}"
+            )
+        return normalized
 
 
 class CandidateProfile(_StrictModel):
@@ -221,6 +262,9 @@ class ApplicationReport(BaseModel):
     job_context: JobContext | None = None
     tailored_responses: list[TailoredResponseLog] = Field(default_factory=list)
     qa_memory_hits: list[str] = Field(default_factory=list)
+    selected_resume_label: str = "default"
+    selected_resume_path: str = ""
+    screenshot_path: str = ""
 
 
 class RunExecutionMeta(BaseModel):
@@ -238,6 +282,9 @@ class RunExecutionMeta(BaseModel):
     requests: int | None = None
     run_dir: str = ""
     report_path: str = ""
+    retry_count: int = 0
+    rate_limit_wait_seconds: float = 0.0
+    fallback_used: bool = False
 
 
 def merge_human_interventions(
@@ -283,6 +330,9 @@ def apply_runtime_state(
     runtime_interventions: list[HumanInterventionLog] | None = None,
     runtime_job_context: JobContext | None = None,
     runtime_memory_hits: list[str] | None = None,
+    runtime_selected_resume_label: str | None = None,
+    runtime_selected_resume_path: str | None = None,
+    runtime_screenshot_path: str | None = None,
 ) -> ApplicationReport:
     """Deterministically apply runtime tool state onto the final ApplicationReport."""
     updates: dict[str, object] = {}
@@ -302,6 +352,13 @@ def apply_runtime_state(
                 merged_hits.append(key.strip())
                 seen_hits.add(normalized)
         updates["qa_memory_hits"] = merged_hits
+
+    if runtime_selected_resume_label is not None:
+        updates["selected_resume_label"] = runtime_selected_resume_label
+    if runtime_selected_resume_path is not None:
+        updates["selected_resume_path"] = runtime_selected_resume_path
+    if runtime_screenshot_path is not None:
+        updates["screenshot_path"] = runtime_screenshot_path
 
     return report.model_copy(update=updates) if updates else report
 

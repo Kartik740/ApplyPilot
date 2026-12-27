@@ -1,8 +1,9 @@
-"""Local browser-use 1.0 runner with portal login, Q&A memory, SQLite tracking, and dedup."""
+"""Local browser-use 1.0 runner with resilience, multi-resume routing, screenshots, and tracking."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 from dataclasses import dataclass
@@ -20,9 +21,11 @@ from rich.panel import Panel
 from rich.table import Table
 
 from apply_pilot.config import BrowserMode, Settings
-from apply_pilot.llm_factory import create_llm
+from apply_pilot.llm_factory import create_resilient_llm
+from apply_pilot.llm_resilience import ResilientLLMTelemetry
 from apply_pilot.prompts import build_system_message, build_task_prompt
 from apply_pilot.qa_memory import QAMemoryStore, extract_learnable_interventions
+from apply_pilot.resume_router import select_best_resume
 from apply_pilot.schemas import (
     ApplicationReport,
     HumanInterventionLog,
@@ -105,17 +108,24 @@ def _build_execution_meta(
     result: Any,
     run_dir: Path,
     report_path: Path,
+    llm_telemetry: ResilientLLMTelemetry | None = None,
 ) -> RunExecutionMeta:
-    """Extract provider/model/steps/duration/cost/usage into a typed RunExecutionMeta."""
+    """Extract provider/model/steps/duration/cost/usage/resilience into RunExecutionMeta."""
     raw_usage = getattr(result, "usage", None)
     usage_dict: dict[str, Any] = dict(raw_usage) if raw_usage else {}
 
     duration_val = getattr(result, "duration_s", None)
     cost_val = getattr(result, "cost_usd", None)
 
+    active_model = (
+        llm_telemetry.active_model
+        if llm_telemetry and llm_telemetry.active_model
+        else settings.llm_model
+    )
+
     return RunExecutionMeta(
         provider=settings.llm_provider,
-        model=settings.llm_model,
+        model=active_model,
         steps=_safe_int(getattr(result, "steps", None)),
         duration_seconds=float(duration_val) if isinstance(duration_val, (int, float)) else None,
         cost_usd=float(cost_val) if isinstance(cost_val, (int, float)) else None,
@@ -126,7 +136,31 @@ def _build_execution_meta(
         requests=_safe_int(usage_dict.get("requests")),
         run_dir=str(run_dir),
         report_path=str(report_path),
+        retry_count=llm_telemetry.retry_count if llm_telemetry else 0,
+        rate_limit_wait_seconds=round(llm_telemetry.rate_limit_wait_seconds, 2) if llm_telemetry else 0.0,
+        fallback_used=llm_telemetry.fallback_triggered if llm_telemetry else False,
     )
+
+
+async def _capture_final_screenshot(browser: Browser, run_dir: Path) -> str:
+    """Capture deterministic PNG screenshot of the pre-submit page via CDP."""
+    try:
+        cdp = browser._cdp()  # noqa: SLF001 - verified browser-use 1.0.12 CDP helper
+        resp = await asyncio.to_thread(
+            cdp,
+            "Page.captureScreenshot",
+            format="png",
+            fromSurface=True,
+        )
+        encoded = resp.get("data") if isinstance(resp, dict) else None
+        if not encoded:
+            return ""
+        dest = run_dir / "final_review.png"
+        dest.write_bytes(base64.b64decode(encoded))
+        return str(dest)
+    except Exception as exc:
+        console.print(f"[yellow]Warning: could not capture final review screenshot: {escape(str(exc))}[/yellow]")
+        return ""
 
 
 def _extract_report(url: str, result: Any) -> ApplicationReport:
@@ -210,9 +244,13 @@ def _print_summary(
         f"URL: {escape(report.url)}",
         f"Status: [{status_style}]{report.status}[/{status_style}]",
         f"Resume Uploaded: {resume_text}    Stopped Before Submit: {submit_text}",
+        f"Selected Resume: {escape(report.selected_resume_label)}"
+        + (f" ({escape(report.selected_resume_path)})" if report.selected_resume_path else ""),
         f"Pages Visited: {report.pages_visited}    Current Stage: {stage_text}",
         f"Report Saved: {escape(str(report_path))}",
     ]
+    if report.screenshot_path:
+        header_lines.append(f"Screenshot Saved: {escape(report.screenshot_path)}")
     if report.qa_memory_hits:
         header_lines.append("Q&A Memory Hits: " + escape(", ".join(report.qa_memory_hits)))
 
@@ -237,6 +275,14 @@ def _print_summary(
         token_parts.append(f"req={meta.requests}")
     if token_parts:
         metrics.append("Tokens: " + ", ".join(token_parts))
+
+    if meta.retry_count > 0 or meta.fallback_used:
+        res_bits = [f"Retries: {meta.retry_count}"]
+        if meta.rate_limit_wait_seconds > 0:
+            res_bits.append(f"waited {meta.rate_limit_wait_seconds:.1f}s")
+        if meta.fallback_used:
+            res_bits.append(f"Fallback: {escape(meta.model)}")
+        metrics.append(" | ".join(res_bits))
 
     if metrics:
         header_lines.append(" | ".join(metrics))
@@ -446,7 +492,9 @@ async def _prompt_status_confirmation(
     elif choice in mapping:
         chosen = mapping[choice]
     else:
-        console.print(f"[yellow]Unrecognized choice {escape(choice)!r}; keeping '{escape(default_status)}'.[/yellow]")
+        console.print(
+            f"[yellow]Unrecognized choice {escape(choice)!r}; keeping '{escape(default_status)}'.[/yellow]"
+        )
         return default_status
 
     tracker.update_status(app_id, chosen)
@@ -465,16 +513,20 @@ async def run_application_async(
     interactive: bool = True,
     learn: bool = True,
     qa_bank_path: Path | None = None,
+    isolate_qa_bank: bool = False,
     tracker_db_path: Path | None = None,
     force: bool = False,
     confirm_status: bool = True,
+    resume_label: str | None = None,
 ) -> RunOutcome:
-    """Validate inputs, dedup-check SQLite, launch browser, run agent, record telemetry & report."""
+    """Validate inputs, route resume, dedup-check SQLite, launch browser, run agent, screenshot & track."""
     os.environ["ANONYMIZED_TELEMETRY"] = "true" if settings.anonymized_telemetry else "false"
 
     validated_url = validate_http_url(url)
     profile = load_profile(profile_path)
-    llm = create_llm(settings)
+    # Fail fast if --resume label is unknown before launching Chrome or creating LLM calls.
+    initial_resume = select_best_resume(profile, job_context=None, explicit_label=resume_label)
+    llm, llm_telemetry = create_resilient_llm(settings)
 
     tracker = ApplicationTracker(tracker_db_path) if tracker_db_path is not None else None
     if tracker is not None and not force:
@@ -496,8 +548,15 @@ async def run_application_async(
             if ans.strip().lower() not in ("y", "yes"):
                 raise DuplicateApplicationError("Aborted by user (duplicate URL already tracked).")
 
-    qa_store = QAMemoryStore(qa_bank_path if qa_bank_path is not None else settings.qa_bank_path)
-    qa_entries = qa_store.get_prompt_entries(max_entries=25)
+    if isolate_qa_bank:
+        qa_store: QAMemoryStore | None = None
+        qa_entries: list[QAEntry] = []
+        effective_learn = False
+        console.print("[dim]QA Bank: isolated (pass --qa-bank PATH to persist test learning)[/dim]")
+    else:
+        qa_store = QAMemoryStore(qa_bank_path if qa_bank_path is not None else settings.qa_bank_path)
+        qa_entries = qa_store.get_prompt_entries(max_entries=25)
+        effective_learn = learn
 
     run_dir = _create_run_dir(runs_dir)
     browser = _build_browser(
@@ -506,10 +565,12 @@ async def run_application_async(
         headless=settings.headless,
     )
 
-    state = AgentRunState()
+    state = AgentRunState(selected_resume=initial_resume)
     tools = build_agent_tools(
         state,
         qa_store=qa_store,
+        profile=profile,
+        explicit_resume_label=resume_label,
         interactive=interactive,
         headless=settings.headless,
     )
@@ -520,6 +581,8 @@ async def run_application_async(
             profile=profile,
             dry_run=dry_run,
             qa_entries=qa_entries,
+            selected_resume=initial_resume,
+            explicit_resume_locked=bool(resume_label),
         ),
         llm=llm,
         browser=browser,
@@ -536,8 +599,9 @@ async def run_application_async(
         console.print(
             f"[dim]Provider: {escape(settings.llm_provider)} ({escape(settings.llm_model)}) | "
             f"Browser: {settings.browser_mode} | Interactive: {interactive and not settings.headless} | "
-            f"QA Bank Entries: {len(qa_entries)} | Max steps: {settings.max_steps} | "
-            f"Headless: {settings.headless} | Run dir: {escape(str(run_dir))}[/dim]"
+            f"QA Bank Entries: {len(qa_entries)} | Resume: {escape(initial_resume.label)} | "
+            f"Max steps: {settings.max_steps} | Headless: {settings.headless} | "
+            f"Run dir: {escape(str(run_dir))}[/dim]"
         )
         try:
             result = await agent.run(max_steps=settings.max_steps)
@@ -546,17 +610,32 @@ async def run_application_async(
                 raise RuntimeError(_format_chrome_attach_error(exc)) from exc
             raise
 
+        steps = getattr(result, "steps", None)
+        screenshot_path = ""
+        if isinstance(steps, int) and steps > 0:
+            screenshot_path = await _capture_final_screenshot(browser, run_dir)
+
+        final_resume = state.selected_resume or initial_resume
         report = _extract_report(url=validated_url, result=result)
         report = apply_runtime_state(
             report,
             runtime_interventions=state.interventions,
             runtime_job_context=state.job_context,
             runtime_memory_hits=state.memory_hits,
+            runtime_selected_resume_label=final_resume.label,
+            runtime_selected_resume_path=str(final_resume.path),
+            runtime_screenshot_path=screenshot_path,
         )
 
         report_path = run_dir / "report.json"
         report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
-        meta = _build_execution_meta(settings, result, run_dir, report_path)
+        meta = _build_execution_meta(
+            settings,
+            result,
+            run_dir,
+            report_path,
+            llm_telemetry=llm_telemetry,
+        )
 
         app_id: int | None = None
         final_status = report.status
@@ -564,7 +643,8 @@ async def run_application_async(
             app_id = tracker.record_run(
                 report=report,
                 meta=meta,
-                resume_path=profile.files.resume_pdf,
+                resume_path=final_resume.path,
+                resume_label=final_resume.label,
             )
 
         _print_summary(report=report, meta=meta, report_path=report_path)
@@ -582,12 +662,11 @@ async def run_application_async(
                 if similar:
                     ids_str = ", ".join(f"#{rec.id} ({rec.status})" for rec in similar[:5])
                     console.print(
-                        f"[yellow]Note: Similar company + role already exists under a different URL:[/yellow] "
+                        "[yellow]Note: Similar company + role already exists under a different URL:[/yellow] "
                         f"{escape(ids_str)}"
                     )
 
-        steps = getattr(result, "steps", None)
-        if learn and interactive and not settings.headless and steps != 0:
+        if effective_learn and qa_store is not None and interactive and not settings.headless and steps != 0:
             detected_company = report.job_context.company if report.job_context else None
             await _prompt_learn_interventions(
                 state.interventions,
@@ -640,9 +719,11 @@ def run_application(
     interactive: bool = True,
     learn: bool = True,
     qa_bank_path: Path | None = None,
+    isolate_qa_bank: bool = False,
     tracker_db_path: Path | None = None,
     force: bool = False,
     confirm_status: bool = True,
+    resume_label: str | None = None,
 ) -> RunOutcome:
     """Synchronous entry point for running an application fill job."""
     return asyncio.run(
@@ -656,9 +737,11 @@ def run_application(
             interactive=interactive,
             learn=learn,
             qa_bank_path=qa_bank_path,
+            isolate_qa_bank=isolate_qa_bank,
             tracker_db_path=tracker_db_path,
             force=force,
             confirm_status=confirm_status,
+            resume_label=resume_label,
         )
     )
 

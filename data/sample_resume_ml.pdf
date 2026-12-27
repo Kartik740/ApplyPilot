@@ -1,0 +1,67 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Length 960 >>
+stream
+BT
+/F1 18 Tf
+50 750 Td
+(Aarav Sharma \\(ML / AI Track Variant\\)) Tj
+/F1 10 Tf
+0 -20 Td
+(Bengaluru, Karnataka, India | aarav.sharma.example@example.com | +91-9876543210) Tj
+0 -15 Td
+(GitHub: github.com/aarav-sharma-example | LinkedIn: linkedin.com/in/aarav-sharma-example) Tj
+0 -15 Td
+0 -10 Td
+(EDUCATION) Tj
+0 -15 Td
+(National Institute of Technology Karnataka - B.Tech, Computer Science \\(2023 - 2027\\)) Tj
+0 -15 Td
+(GPA: 8.75 / 10.0) Tj
+0 -15 Td
+0 -10 Td
+(EXPERIENCE) Tj
+0 -15 Td
+(Software Engineering Intern, Acme Cloud Labs \\(May 2025 - Jul 2025\\)) Tj
+0 -15 Td
+(- Built Python data pipelines and automated pytest evaluation suites.) Tj
+0 -15 Td
+0 -10 Td
+(ML & AI PROJECTS) Tj
+0 -15 Td
+(QueryPulse Analytics \\(Python, PyTorch, scikit-learn, FastAPI\\)) Tj
+0 -15 Td
+(- Placeholder ML/AI focused resume variant for ApplyPilot multi-resume routing tests.) Tj
+0 -15 Td
+0 -10 Td
+([PLACEHOLDER DUMMY ML RESUME FOR APPLYPILOT PHASE 5 TESTING]) Tj
+0 -15 Td
+ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000247 00000 n 
+0000000317 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1328
+%%EOF

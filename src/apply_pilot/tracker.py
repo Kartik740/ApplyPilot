@@ -63,6 +63,9 @@ CREATE TABLE IF NOT EXISTS applications (
     qa_memory_hits_json TEXT NOT NULL DEFAULT '[]',
     job_summary TEXT NOT NULL DEFAULT '',
     report_path TEXT NOT NULL DEFAULT '',
+    screenshot_path TEXT NOT NULL DEFAULT '',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    fallback_used INTEGER NOT NULL DEFAULT 0,
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -84,6 +87,12 @@ CREATE TABLE IF NOT EXISTS application_queue (
 );
 """
 
+_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("screenshot_path", "TEXT NOT NULL DEFAULT ''"),
+    ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("fallback_used", "INTEGER NOT NULL DEFAULT 0"),
+)
+
 CSV_COLUMNS = [
     "id",
     "status",
@@ -103,6 +112,8 @@ CSV_COLUMNS = [
     "output_tokens",
     "cache_read_tokens",
     "requests",
+    "retry_count",
+    "fallback_used",
     "pages_visited",
     "filled_count",
     "flagged_count",
@@ -110,6 +121,7 @@ CSV_COLUMNS = [
     "created_at",
     "updated_at",
     "report_path",
+    "screenshot_path",
     "notes",
 ]
 
@@ -148,6 +160,9 @@ class ApplicationRecord(BaseModel):
     qa_memory_hits_json: str = "[]"
     job_summary: str = ""
     report_path: str = ""
+    screenshot_path: str = ""
+    retry_count: int = 0
+    fallback_used: int = 0
     notes: str = ""
     created_at: str
     updated_at: str
@@ -195,7 +210,13 @@ class EnqueueResult(BaseModel):
 
 
 def _row_to_app_record(row: sqlite3.Row) -> ApplicationRecord:
-    return ApplicationRecord(**dict(row))
+    data = dict(row)
+    for col in ("filled_count", "flagged_count", "intervention_count", "retry_count", "fallback_used"):
+        if data.get(col) is None:
+            data[col] = 0
+    if data.get("screenshot_path") is None:
+        data["screenshot_path"] = ""
+    return ApplicationRecord(**data)
 
 
 def _row_to_queue_item(row: sqlite3.Row) -> QueueItem:
@@ -225,10 +246,19 @@ class ApplicationTracker:
         finally:
             conn.close()
 
+    def _migrate_schema(self, conn: sqlite3.Connection) -> None:
+        """Idempotently add Phase 5 columns to older Phase 4 `applications` tables."""
+        rows = conn.execute("PRAGMA table_info(applications)").fetchall()
+        existing_cols = {str(r["name"]) for r in rows}
+        for col_name, col_def in _MIGRATION_COLUMNS:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE applications ADD COLUMN {col_name} {col_def}")
+
     def init_schema(self) -> None:
-        """Create tracker and queue tables plus indexes if they do not exist."""
+        """Create tracker and queue tables plus indexes, applying idempotent migrations."""
         with self._connect() as conn:
             conn.executescript(_SCHEMA_SQL)
+            self._migrate_schema(conn)
 
     def count_applications(self) -> int:
         with self._connect() as conn:
@@ -315,7 +345,8 @@ class ApplicationTracker:
                     cache_read_tokens, requests, pages_visited,
                     filled_count, flagged_count, intervention_count,
                     tailored_responses_json, flagged_fields_json, qa_memory_hits_json,
-                    job_summary, report_path, notes, created_at, updated_at
+                    job_summary, report_path, screenshot_path, retry_count, fallback_used,
+                    notes, created_at, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
@@ -323,7 +354,8 @@ class ApplicationTracker:
                     ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
-                    ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?
                 )
                 """,
                 (
@@ -353,6 +385,9 @@ class ApplicationTracker:
                     memory_hits_json,
                     job_summary,
                     meta.report_path,
+                    report.screenshot_path,
+                    meta.retry_count,
+                    1 if meta.fallback_used else 0,
                     combined_notes,
                     now,
                     now,

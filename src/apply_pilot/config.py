@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     headless: bool = False
     browser_mode: BrowserMode = "chromium"
 
+    llm_max_retries: int = Field(default=4, ge=0, le=20)
+    llm_retry_base_delay_sec: float = Field(default=3.0, gt=0.0)
+    llm_max_retry_wait_sec: float = Field(default=65.0, ge=1.0)
+    llm_min_request_interval_sec: float = Field(default=0.0, ge=0.0)
+    llm_fallback_model: str | None = None
+
     browser_profile_dir: Path = Path("./data/browser_profile")
     profile_path: Path = Path("./data/profile.json")
     qa_bank_path: Path = Path("./data/qa_bank.json")
@@ -54,6 +60,7 @@ class Settings(BaseSettings):
         "openai_api_key",
         "anthropic_api_key",
         "browser_use_api_key",
+        "llm_fallback_model",
         mode="before",
     )
     @classmethod

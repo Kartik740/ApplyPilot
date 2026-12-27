@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from apply_pilot.resume_router import SelectedResume
 from apply_pilot.schemas import CandidateProfile, QAEntry
 
 EXTEND_SYSTEM_MESSAGE = """
@@ -31,6 +32,10 @@ NON-NEGOTIABLE SAFETY & ACCURACY RULES:
    - NEVER invent, guess, estimate, or infer missing facts (e.g., expected salary/stipend,
      earliest joining date if absent, referral names/codes, unprovided demographic/EEO answers,
      GPA conversions, or nice-to-have skills not listed in the profile).
+   - Never invent an exact calendar day, salary figure, or precise number when the profile only
+     gives a rough timeframe or range (for example, do not guess `YYYY-MM-01` or the `15th` from
+     `"May 2027"`); escalate via `ask_human` if required and blocking, or flag it in
+     `flagged_fields` if optional/non-blocking.
 
 3. JOB CONTEXT CAPTURE & GROUNDED TAILORING:
    - Whenever a job description, role title, or company overview is visible (e.g., Stage 0 landing page
@@ -76,9 +81,14 @@ NON-NEGOTIABLE SAFETY & ACCURACY RULES:
      element; call `ask_human` if it blocks advancing, otherwise record it in `flagged_fields` and move on.
 
 6. COMPLETION & AUDIT ACCURACY:
+   - Custom tools (`ask_human`, `save_job_context`, `lookup_qa_memory`) are TOP-LEVEL tool calls—
+     NEVER invoke them as Python functions inside a `python` REPL block.
    - Never call `finish()` or `finish_from_repl()` inside a Python REPL code block—they are NOT
      Python REPL functions. Use the runtime's standard completion / structured output delivery
      mechanism when done.
+   - When multiple resume variants are configured, call `save_job_context(...)` before uploading a
+     resume and upload the exact file path returned by `save_job_context(...)` (or the locked CLI
+     resume path if explicitly specified in the task prompt).
    - Leave `human_interventions` EMPTY (`[]`) in your final JSON—the ApplyPilot runtime records
      every `ask_human` call deterministically and attaches it automatically (echoing them creates duplicates).
    - Only record fields in `filled_fields` that you actually populated on the page.
@@ -119,9 +129,40 @@ def build_task_prompt(
     profile: CandidateProfile,
     dry_run: bool = True,
     qa_entries: list[QAEntry] | None = None,
+    selected_resume: SelectedResume | None = None,
+    explicit_resume_locked: bool = False,
 ) -> str:
-    """Build the task prompt with URL, absolute resume path, profile JSON, and Q&A memory bank."""
-    resume_path = str(profile.files.resume_pdf.resolve())
+    """Build the task prompt with URL, resume path/routing guidance, profile JSON, and Q&A memory bank."""
+    initial_resume = selected_resume
+    resume_path = str(
+        initial_resume.path.resolve()
+        if initial_resume is not None
+        else profile.files.resume_pdf.resolve()
+    )
+    resume_label = initial_resume.label if initial_resume is not None else "default"
+    has_variants = bool(profile.files.resumes)
+
+    if explicit_resume_locked:
+        resume_block = (
+            f"RESUME PDF FILE PATH (LOCKED via --resume '{resume_label}' — use this exact path):\n"
+            f"{resume_path}"
+        )
+    elif has_variants:
+        variant_summary = ", ".join(
+            f"{lbl} ({', '.join(var.tags[:5])})" for lbl, var in profile.files.resumes.items()
+        )
+        resume_block = (
+            f"RESUME PDF ROUTING (multiple variants available: {variant_summary}):\n"
+            f"Initial/default path: {resume_path} (label: '{resume_label}')\n"
+            "IMPORTANT: Call `save_job_context(...)` BEFORE uploading a resume so ApplyPilot selects "
+            "the best matching resume variant and returns the exact absolute path to upload."
+        )
+    else:
+        resume_block = (
+            "RESUME PDF FILE PATH (use this exact absolute path for file upload):\n"
+            f"{resume_path}"
+        )
+
     profile_json = json.dumps(profile.model_dump(mode="json"), indent=2)
     qa_section = _format_qa_memory_section(qa_entries)
     mode_label = (
@@ -134,10 +175,9 @@ def build_task_prompt(
 
 Execution Mode: {mode_label}
 
-Your objective is to capture the Job Description context, progress through the application flow (including a Job Description landing page and multi-step form pages if present), accurately fill every supported field using the strict truth hierarchy below, draft grounded tailored answers for open-ended JD questions, upload the resume PDF, consult the Q&A memory bank before calling `ask_human`, leave non-blocking missing fields blank and flagged, and HARD STOP before clicking any terminal Submit / Apply button.
+Your objective is to capture the Job Description context, progress through the application flow (including a Job Description landing page and multi-step form pages if present), accurately fill every supported field using the strict truth hierarchy below, draft grounded tailored answers for open-ended JD questions, upload the selected resume PDF, consult the Q&A memory bank before calling `ask_human`, leave non-blocking missing fields blank and flagged, and HARD STOP before clicking any terminal Submit / Apply button.
 
-RESUME PDF FILE PATH (use this exact absolute path for file upload):
-{resume_path}
+{resume_block}
 
 CANDIDATE PROFILE JSON (1st precedence — core structured facts; 3rd precedence — custom_qa):
 ```json
@@ -153,9 +193,9 @@ STEP-BY-STEP INSTRUCTIONS:
    - For custom comboboxes / searchable dropdowns (`role="combobox"`), click/type to filter options and click the matching option explicitly.
    - For open-ended JD questions, tailor concisely in first person to the captured `JobContext`, cite ONLY verified facts from `profile.json` or `qa_bank.json`, respect character/word limits, and log each answer in `tailored_responses` with `grounded_sources`. Never claim unlisted JD nice-to-have skills!
    - If there is a simple factual accuracy confirmation checkbox on the draft form, you may check it; do NOT click any terminal Submit / Apply button.
-3. Upload the resume PDF using the exact absolute path `{resume_path}` on the resume file input and confirm on the page that the filename appears.
+3. Upload the resume PDF using the exact absolute path returned by `save_job_context(...)` (or `{resume_path}` if no variant routing override occurred) on the resume file input and confirm on the page that the filename appears.
 4. Handle missing information and blockers carefully:
-   - Check the injected Q&A Memory Bank AND call `lookup_qa_memory(query=...)` before calling `ask_human`. Record any reused memory `field_key` in `qa_memory_hits`.
+   - Check the injected Q&A Memory Bank AND call `lookup_qa_memory(query=...)` as a top-level tool call (NEVER inside a `python` REPL block) before calling `ask_human`. Record any reused memory `field_key` in `qa_memory_hits`.
    - Optional missing field (e.g., referral code, optional stipend): leave BLANK and record in `flagged_fields`. Do NOT call `ask_human`.
    - Required missing field on a single/final page (not blocking further steps): leave BLANK and record in `flagged_fields`.
    - Blocking obstacle (CAPTCHA, login/2FA wall, OR a required missing field that prevents advancing past "Next" / "Save and Continue" / "Review Application", OR a widget that fails after 2 attempts): call `ask_human(category=..., question=..., field_name=...)` once and follow the human's answer. If no human is available or the human replies "abort", stop safely with `status="blocked_auth_or_captcha"`.

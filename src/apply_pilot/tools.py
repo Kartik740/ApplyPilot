@@ -16,7 +16,13 @@ from rich.console import Console
 from rich.panel import Panel
 
 from apply_pilot.qa_memory import QAMemoryStore, normalize_company
-from apply_pilot.schemas import HumanInterventionLog, InterventionCategory, JobContext
+from apply_pilot.resume_router import SelectedResume, select_best_resume
+from apply_pilot.schemas import (
+    CandidateProfile,
+    HumanInterventionLog,
+    InterventionCategory,
+    JobContext,
+)
 
 console = Console()
 
@@ -28,6 +34,7 @@ class AgentRunState:
     interventions: list[HumanInterventionLog] = field(default_factory=list)
     job_context: JobContext | None = None
     memory_hits: list[str] = field(default_factory=list)
+    selected_resume: SelectedResume | None = None
 
     def record_memory_hit(self, field_key: str) -> None:
         cleaned = field_key.strip()
@@ -39,6 +46,8 @@ def build_agent_tools(
     state: AgentRunState,
     *,
     qa_store: QAMemoryStore | None = None,
+    profile: CandidateProfile | None = None,
+    explicit_resume_label: str | None = None,
     interactive: bool = True,
     headless: bool = False,
 ) -> Tools:
@@ -190,6 +199,22 @@ def build_agent_tools(
         state.job_context = ctx
 
         message = f"Saved JobContext for {ctx.role_title or 'role'} at {ctx.company or 'company'}."
+
+        if profile is not None:
+            if explicit_resume_label is None:
+                selected = select_best_resume(profile, ctx)
+                state.selected_resume = selected
+                message += (
+                    f"\nSelected resume: '{selected.label}' -> {selected.path} ({selected.reason}). "
+                    "Upload THIS exact file path when reaching the resume upload field."
+                )
+            elif state.selected_resume is not None:
+                locked = state.selected_resume
+                message += (
+                    f"\nLocked CLI resume: '{locked.label}' -> {locked.path} ({locked.reason}). "
+                    "Upload THIS exact file path when reaching the resume upload field."
+                )
+
         if qa_store is not None and ctx.company:
             norm_co = normalize_company(ctx.company)
             company_entries = [
