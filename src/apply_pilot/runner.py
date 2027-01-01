@@ -36,7 +36,15 @@ from apply_pilot.schemas import (
     load_profile,
     validate_http_url,
 )
-from apply_pilot.tools import AgentRunState, build_agent_tools
+from apply_pilot.session_store import (
+    BrowserSessionStore,
+    collect_registrable_domains,
+    count_distinct_domains,
+    extract_registrable_domain,
+    restore_cookies_to_browser,
+    save_browser_session,
+)
+from apply_pilot.tools import AgentRunState, _cdp_eval, build_agent_tools
 from apply_pilot.tracker import ApplicationRecord, ApplicationStatus, ApplicationTracker
 
 console = Console()
@@ -722,6 +730,58 @@ async def _prompt_learn_interventions(
     return saved
 
 
+async def _graceful_stop_browser(
+    browser: Browser,
+    *,
+    browser_mode: BrowserMode,
+    session_store: BrowserSessionStore | None = None,
+    save_session: bool = False,
+    replace_domains: set[str] | None = None,
+    force_reset_saved_at: bool = False,
+    purge_domains: set[str] | None = None,
+) -> None:
+    """Optionally purge or persist cookies, gracefully close managed Chromium to flush WAL files, then stop."""
+    if purge_domains and session_store is not None:
+        try:
+            purged = session_store.purge_domains(purge_domains)
+            if purged > 0:
+                console.print(
+                    f"[yellow]Saved session for {escape(', '.join(sorted(purge_domains)))} "
+                    f"hit auth block; auto-cleaned {purged} stale cookie(s).[/yellow]"
+                )
+        except Exception as exc:
+            console.print(f"[yellow]Warning while cleaning invalidated session: {escape(str(exc))}[/yellow]")
+    elif save_session and session_store is not None:
+        try:
+            saved_count, domain_count = await save_browser_session(
+                browser,
+                session_store,
+                replace_domains=replace_domains,
+                force_reset_saved_at=force_reset_saved_at,
+            )
+            if saved_count > 0:
+                console.print(
+                    f"[dim]Saved {saved_count} session cookies across {domain_count} domain(s).[/dim]"
+                )
+        except BaseException as exc:
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            console.print(f"[yellow]Warning while saving session cookies: {escape(str(exc))}[/yellow]")
+
+    if browser_mode == "chromium":
+        try:
+            cdp = browser._cdp()  # noqa: SLF001 - verified allowed by browser_harness daemon
+            await asyncio.to_thread(cdp, "Browser.close")
+            await asyncio.sleep(0.6)
+        except Exception:
+            pass
+
+    try:
+        await browser.stop()
+    except Exception as exc:
+        console.print(f"[yellow]Warning while closing browser: {escape(str(exc))}[/yellow]")
+
+
 async def _prompt_status_confirmation(
     tracker: ApplicationTracker,
     app_id: int,
@@ -786,6 +846,9 @@ async def run_application_async(
     learn: bool = True,
     qa_bank_path: Path | None = None,
     isolate_qa_bank: bool = False,
+    session_state_path: Path | None = None,
+    persist_session: bool = True,
+    isolate_session: bool = False,
     tracker_db_path: Path | None = None,
     force: bool = False,
     confirm_status: bool = True,
@@ -829,6 +892,16 @@ async def run_application_async(
         qa_entries = qa_store.get_prompt_entries(max_entries=25)
         effective_learn = learn
 
+    session_store: BrowserSessionStore | None = None
+    if isolate_session:
+        console.print("[dim]Session Store: isolated (pass --session-file PATH to persist test cookies)[/dim]")
+    elif persist_session and settings.browser_mode == "chromium":
+        session_store = BrowserSessionStore(
+            session_state_path if session_state_path is not None else settings.session_state_path,
+            session_ttl_hours=settings.session_cookie_ttl_hours,
+            idle_prune_days=settings.session_idle_prune_days,
+        )
+
     run_dir = _create_run_dir(runs_dir)
     browser = _build_browser(
         settings.browser_mode,
@@ -836,13 +909,14 @@ async def run_application_async(
         headless=settings.headless,
     )
 
-    state = AgentRunState(selected_resume=initial_resume)
+    state = AgentRunState(selected_resume=initial_resume, target_url=validated_url)
     tools = build_agent_tools(
         state,
         qa_store=qa_store,
         profile=profile,
         explicit_resume_label=resume_label,
         browser=browser,
+        session_store=session_store,
         interactive=interactive,
         headless=settings.headless,
     )
@@ -868,7 +942,22 @@ async def run_application_async(
     )
 
     result: Any = None
+    browser_active = False
+    run_report_status = ""
     try:
+        if session_store is not None:
+            saved_cookies = session_store.load_cookies()
+            if saved_cookies:
+                await browser.start()
+                browser_active = True
+                restored, skipped = await restore_cookies_to_browser(browser, saved_cookies)
+                state.restored_domains = collect_registrable_domains(saved_cookies)
+                dom_count = count_distinct_domains(saved_cookies)
+                extra = f" ({skipped} skipped)" if skipped > 0 else ""
+                console.print(
+                    f"[dim]Restored {restored} saved session cookies across {dom_count} domain(s){extra}.[/dim]"
+                )
+
         console.print(f"[cyan]Starting ApplyPilot run[/cyan] -> {escape(validated_url)}")
         console.print(
             f"[dim]Provider: {escape(settings.llm_provider)} ({escape(settings.llm_model)}) | "
@@ -878,6 +967,7 @@ async def run_application_async(
             f"Run dir: {escape(str(run_dir))}[/dim]"
         )
         try:
+            browser_active = True
             result = await agent.run(max_steps=settings.max_steps)
         except RuntimeError as exc:
             if settings.browser_mode == "chrome" and "chrome" in str(exc).lower():
@@ -917,6 +1007,7 @@ async def run_application_async(
 
         app_id: int | None = None
         final_status = report.status
+        run_report_status = report.status
         if tracker is not None:
             app_id = tracker.record_run(
                 report=report,
@@ -980,10 +1071,18 @@ async def run_application_async(
             final_status=final_status,
         )
     finally:
-        try:
-            await browser.stop()
-        except Exception as exc:
-            console.print(f"[yellow]Warning while closing browser: {escape(str(exc))}[/yellow]")
+        purge_set: set[str] | None = None
+        if run_report_status == "blocked_auth_or_captcha" and session_store is not None:
+            dom = extract_registrable_domain(validated_url)
+            if dom:
+                purge_set = {dom}
+        await _graceful_stop_browser(
+            browser,
+            browser_mode=settings.browser_mode,
+            session_store=session_store,
+            save_session=browser_active and session_store is not None and purge_set is None,
+            purge_domains=purge_set,
+        )
 
 
 def run_application(
@@ -998,6 +1097,9 @@ def run_application(
     learn: bool = True,
     qa_bank_path: Path | None = None,
     isolate_qa_bank: bool = False,
+    session_state_path: Path | None = None,
+    persist_session: bool = True,
+    isolate_session: bool = False,
     tracker_db_path: Path | None = None,
     force: bool = False,
     confirm_status: bool = True,
@@ -1016,6 +1118,9 @@ def run_application(
             learn=learn,
             qa_bank_path=qa_bank_path,
             isolate_qa_bank=isolate_qa_bank,
+            session_state_path=session_state_path,
+            persist_session=persist_session,
+            isolate_session=isolate_session,
             tracker_db_path=tracker_db_path,
             force=force,
             confirm_status=confirm_status,
@@ -1024,7 +1129,15 @@ def run_application(
     )
 
 
-async def run_login_session_async(url: str, browser_profile_dir: Path) -> None:
+async def run_login_session_async(
+    url: str,
+    browser_profile_dir: Path,
+    *,
+    session_state_path: Path | None = None,
+    persist_session: bool = True,
+    session_ttl_hours: float = 24.0,
+    idle_prune_days: int = 30,
+) -> None:
     """Open a persistent Chromium session to `<url>` for manual portal login (zero LLM cost)."""
     os.environ["ANONYMIZED_TELEMETRY"] = "false"
     validated_url = validate_http_url(url)
@@ -1035,12 +1148,33 @@ async def run_login_session_async(url: str, browser_profile_dir: Path) -> None:
         headless=False,
     )
     resolved_dir = browser_profile_dir.expanduser().resolve()
+    session_store = (
+        BrowserSessionStore(
+            session_state_path,
+            session_ttl_hours=session_ttl_hours,
+            idle_prune_days=idle_prune_days,
+        )
+        if persist_session and session_state_path is not None
+        else None
+    )
+    browser_active = False
 
     try:
         console.print(f"[cyan]Opening persistent browser profile:[/cyan] {escape(str(resolved_dir))}")
-        console.print(f"[cyan]Navigating to:[/cyan] {escape(validated_url)}")
         await browser.start()
+        browser_active = True
 
+        if session_store is not None:
+            saved_cookies = session_store.load_cookies()
+            if saved_cookies:
+                restored, skipped = await restore_cookies_to_browser(browser, saved_cookies)
+                dom_count = count_distinct_domains(saved_cookies)
+                extra = f" ({skipped} skipped)" if skipped > 0 else ""
+                console.print(
+                    f"[dim]Restored {restored} saved session cookies across {dom_count} domain(s){extra}.[/dim]"
+                )
+
+        console.print(f"[cyan]Navigating to:[/cyan] {escape(validated_url)}")
         cdp = browser._cdp()  # noqa: SLF001 - verified browser-use 1.0.12 CDP helper
         await asyncio.to_thread(cdp, "Page.navigate", url=validated_url)
         try:
@@ -1057,12 +1191,47 @@ async def run_login_session_async(url: str, browser_profile_dir: Path) -> None:
         except (EOFError, KeyboardInterrupt):
             pass
     finally:
-        try:
-            await browser.stop()
-        except Exception as exc:
-            console.print(f"[yellow]Warning while closing browser: {escape(str(exc))}[/yellow]")
+        replace_domains: set[str] | None = None
+        if browser_active and session_store is not None:
+            replace_domains = set()
+            target_dom = extract_registrable_domain(validated_url)
+            if target_dom:
+                replace_domains.add(target_dom)
+            try:
+                final_url = await _cdp_eval(browser, "location.href", await_promise=False)
+                if isinstance(final_url, str) and final_url:
+                    final_dom = extract_registrable_domain(final_url)
+                    if final_dom:
+                        replace_domains.add(final_dom)
+            except Exception:
+                pass
+        await _graceful_stop_browser(
+            browser,
+            browser_mode="chromium",
+            session_store=session_store,
+            save_session=browser_active and session_store is not None,
+            replace_domains=replace_domains or None,
+            force_reset_saved_at=True,
+        )
 
 
-def run_login_session(url: str, browser_profile_dir: Path) -> None:
+def run_login_session(
+    url: str,
+    browser_profile_dir: Path,
+    *,
+    session_state_path: Path | None = None,
+    persist_session: bool = True,
+    session_ttl_hours: float = 24.0,
+    idle_prune_days: int = 30,
+) -> None:
     """Synchronous entry point for zero-token persistent portal login."""
-    asyncio.run(run_login_session_async(url=url, browser_profile_dir=browser_profile_dir))
+    asyncio.run(
+        run_login_session_async(
+            url=url,
+            browser_profile_dir=browser_profile_dir,
+            session_state_path=session_state_path,
+            persist_session=persist_session,
+            session_ttl_hours=session_ttl_hours,
+            idle_prune_days=idle_prune_days,
+        )
+    )

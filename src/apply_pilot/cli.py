@@ -22,6 +22,7 @@ from apply_pilot.config import load_settings
 from apply_pilot.qa_memory import QAMemoryStore, normalize_company
 from apply_pilot.resume_router import select_best_resume
 from apply_pilot.schemas import load_profile, validate_http_url
+from apply_pilot.session_store import BrowserSessionStore
 from apply_pilot.tracker import (
     VALID_APPLICATION_STATUSES,
     ApplicationTracker,
@@ -56,11 +57,17 @@ profile_app = typer.Typer(
     help="Initialize and inspect candidate profile & resume variants.",
     no_args_is_help=True,
 )
+session_app = typer.Typer(
+    name="session",
+    help="Inspect or clear persisted browser login sessions (cookies).",
+    no_args_is_help=True,
+)
 
 app.add_typer(qa_app, name="qa")
 app.add_typer(tracker_app, name="tracker")
 app.add_typer(queue_app, name="queue")
 app.add_typer(profile_app, name="profile")
+app.add_typer(session_app, name="session")
 
 console = Console()
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -146,6 +153,109 @@ def _resolve_qa_bank_path(qa_bank: Path | None) -> Path:
 
 def _resolve_tracker_db_path(db: Path | None) -> Path:
     return db if db is not None else load_settings().tracker_db_path
+
+
+def _resolve_session_state_path(session_file: Path | None) -> Path:
+    return session_file if session_file is not None else load_settings().session_state_path
+
+
+# ---------------------------------------------------------------------------
+# Session management commands
+# ---------------------------------------------------------------------------
+
+
+@session_app.command("status")
+def session_status(
+    session_file: Annotated[
+        Path | None,
+        typer.Option("--session-file", help="Cookie store JSON path (defaults to SESSION_STATE_PATH)."),
+    ] = None,
+) -> None:
+    """Display saved portal domains and cookie counts (never displays cookie values)."""
+    settings = load_settings()
+    store = BrowserSessionStore(
+        _resolve_session_state_path(session_file),
+        session_ttl_hours=settings.session_cookie_ttl_hours,
+        idle_prune_days=settings.session_idle_prune_days,
+    )
+    summary = store.get_summary()
+
+    header = (
+        f"Path: {escape(summary.path)}\n"
+        f"Exists: {'yes' if summary.exists else 'no'}\n"
+        f"Total Cookies: {summary.total_cookies} "
+        f"(session={summary.session_cookies}, persistent={summary.persistent_cookies})\n"
+        f"Distinct Domains: {summary.distinct_domains}\n"
+        f"Last Updated: {escape(summary.updated_at or '-')}"
+    )
+    console.print(Panel(header, title="Saved Browser Sessions", border_style="cyan"))
+
+    table = Table(title="Cookies by Domain", show_lines=False)
+    table.add_column("Domain", style="cyan")
+    table.add_column("Total", justify="right")
+    table.add_column("Session (SSO)", justify="right", style="magenta")
+    table.add_column("Persistent", justify="right", style="green")
+    if summary.domains:
+        for item in summary.domains:
+            table.add_row(
+                escape(item.domain),
+                str(item.total),
+                str(item.session),
+                str(item.persistent),
+            )
+    else:
+        table.add_row("(none)", "0", "0", "0")
+    console.print(table)
+
+
+@session_app.command("clear")
+def session_clear(
+    domain: Annotated[
+        str | None,
+        typer.Option("--domain", help="Clear only cookies matching this domain substring (e.g. amazon)."),
+    ] = None,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Skip confirmation prompt."),
+    ] = False,
+    clear_profile: Annotated[
+        bool,
+        typer.Option("--clear-profile", help="Also wipe the persistent browser profile directory."),
+    ] = False,
+    session_file: Annotated[
+        Path | None,
+        typer.Option("--session-file", help="Cookie store JSON path (defaults to SESSION_STATE_PATH)."),
+    ] = None,
+    browser_profile_dir: Annotated[
+        Path | None,
+        typer.Option("--browser-profile-dir", help="Profile dir to wipe when --clear-profile is set."),
+    ] = None,
+) -> None:
+    """Clear all saved sessions or only cookies matching `--domain`."""
+    if not yes:
+        target_desc = f"cookies matching '{domain}'" if domain else "ALL saved browser session cookies"
+        if clear_profile:
+            target_desc += " AND the persistent Chromium profile directory"
+        if not typer.confirm(f"Remove {target_desc}?", default=False):
+            console.print("[dim]Cancelled.[/dim]")
+            return
+
+    store = BrowserSessionStore(_resolve_session_state_path(session_file))
+    removed = store.clear(domain=domain)
+    if domain:
+        console.print(f"[green]Removed {removed} cookie(s) matching[/green] {escape(domain)}")
+    else:
+        console.print(f"[green]Cleared {removed} saved session cookie(s).[/green]")
+
+    if clear_profile:
+        prof_dir = (
+            browser_profile_dir if browser_profile_dir is not None else load_settings().browser_profile_dir
+        ).expanduser().resolve()
+        if prof_dir.exists():
+            shutil.rmtree(prof_dir, ignore_errors=False)
+            console.print(f"[green]Removed browser profile directory:[/green] {escape(str(prof_dir))}")
+        else:
+            console.print(f"[dim]Browser profile directory does not exist: {escape(str(prof_dir))}[/dim]")
 
 
 def _render_qa_table(entries: list, title: str) -> None:
@@ -699,6 +809,8 @@ def queue_clear(
 def queue_run(
     profile: Annotated[Path | None, typer.Option("--profile", help="Candidate profile JSON path.")] = None,
     qa_bank: Annotated[Path | None, typer.Option("--qa-bank", help="Q&A bank JSON path.")] = None,
+    session_file: Annotated[Path | None, typer.Option("--session-file", help="Cookie store JSON path (defaults to SESSION_STATE_PATH).")] = None,
+    no_persist_session: Annotated[bool, typer.Option("--no-persist-session", help="Disable cookie restore/save for this run.")] = False,
     db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
     resume: Annotated[str | None, typer.Option("--resume", help="Explicit resume variant label override.")] = None,
     provider: Annotated[LLMProviderOption | None, typer.Option("--provider", case_sensitive=False, help="Override LLM_PROVIDER.")] = None,
@@ -773,6 +885,8 @@ def queue_run(
                 interactive=interactive,
                 learn=learn,
                 qa_bank_path=qa_bank,
+                session_state_path=session_file,
+                persist_session=not no_persist_session,
                 tracker_db_path=db_path,
                 force=force,
                 confirm_status=confirm_status,
@@ -856,6 +970,14 @@ def validate(
         Path | None,
         typer.Option("--qa-bank", help="Path to Q&A bank JSON (defaults to QA_BANK_PATH)."),
     ] = None,
+    session_file: Annotated[
+        Path | None,
+        typer.Option("--session-file", help="Cookie store JSON path (defaults to SESSION_STATE_PATH)."),
+    ] = None,
+    no_persist_session: Annotated[
+        bool,
+        typer.Option("--no-persist-session", help="Disable restoring/saving SSO cookies JSON for this run."),
+    ] = False,
     resume: Annotated[
         str | None,
         typer.Option("--resume", help="Explicit resume variant label override."),
@@ -1004,7 +1126,26 @@ def validate(
         "Runtime Flags",
         f"max_steps={settings.max_steps}, headless={settings.headless}, enable_judge={settings.enable_judge}",
     )
-    table.add_row("Browser Profile Dir", escape(str(settings.browser_profile_dir)))
+    table.add_row("Browser Profile Dir", escape(str(settings.browser_profile_dir.expanduser().resolve())))
+    session_summary = BrowserSessionStore(
+        settings.session_state_path,
+        session_ttl_hours=settings.session_cookie_ttl_hours,
+        idle_prune_days=settings.session_idle_prune_days,
+    ).get_summary()
+    ttl_note = f"ttl={settings.session_cookie_ttl_hours:g}h, idle_prune={settings.session_idle_prune_days}d"
+    if session_summary.exists:
+        table.add_row(
+            "Session Store",
+            escape(
+                f"OK ({settings.session_state_path} — {session_summary.total_cookies} cookies across "
+                f"{session_summary.distinct_domains} domains; {ttl_note})"
+            ),
+        )
+    else:
+        table.add_row(
+            "Session Store",
+            escape(f"OK ({settings.session_state_path} — not created yet, 0 cookies; {ttl_note})"),
+        )
 
     console.print(table)
     console.print("[bold green]Validation passed.[/bold green]")
@@ -1027,6 +1168,14 @@ def login(
             help="Persistent Chromium profile directory (defaults to BROWSER_PROFILE_DIR).",
         ),
     ] = None,
+    session_file: Annotated[
+        Path | None,
+        typer.Option("--session-file", help="Cookie store JSON path (defaults to SESSION_STATE_PATH)."),
+    ] = None,
+    no_persist_session: Annotated[
+        bool,
+        typer.Option("--no-persist-session", help="Skip restoring/saving SSO cookies JSON."),
+    ] = False,
 ) -> None:
     """Open a persistent local Chromium session for manual portal login (OAuth, 2FA, CAPTCHA) with zero LLM cost."""
     try:
@@ -1042,11 +1191,19 @@ def login(
         raise typer.Exit(code=1) from exc
 
     target_dir = browser_profile_dir if browser_profile_dir is not None else settings.browser_profile_dir
+    target_session = session_file if session_file is not None else settings.session_state_path
 
     from apply_pilot.runner import run_login_session
 
     try:
-        run_login_session(url=validated_url, browser_profile_dir=target_dir)
+        run_login_session(
+            url=validated_url,
+            browser_profile_dir=target_dir,
+            session_state_path=target_session,
+            persist_session=not no_persist_session,
+            session_ttl_hours=settings.session_cookie_ttl_hours,
+            idle_prune_days=settings.session_idle_prune_days,
+        )
     except Exception as exc:
         console.print(f"[bold red]Login session failed:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -1069,6 +1226,10 @@ def test_local(
     qa_bank: Annotated[
         Path | None,
         typer.Option("--qa-bank", help="Optional Q&A bank JSON path (omitted = isolated, never touches data/qa_bank.json)."),
+    ] = None,
+    session_file: Annotated[
+        Path | None,
+        typer.Option("--session-file", help="Optional cookie store JSON path (omitted = isolated, never touches real cookies)."),
     ] = None,
     db: Annotated[
         Path | None,
@@ -1158,6 +1319,7 @@ def test_local(
 
     interactive = (not no_interactive) and (not settings.headless)
     isolate_qa = qa_bank is None
+    isolate_sess = session_file is None
     learn = (not no_learn) and interactive and (not isolate_qa)
     confirm_status = (not no_confirm_status) and interactive
     server, thread, url = _start_mock_ats_server(html_path)
@@ -1172,6 +1334,9 @@ def test_local(
             learn=learn,
             qa_bank_path=qa_bank,
             isolate_qa_bank=isolate_qa,
+            session_state_path=session_file,
+            persist_session=not isolate_sess,
+            isolate_session=isolate_sess,
             tracker_db_path=db,
             force=force,
             confirm_status=confirm_status,
@@ -1204,6 +1369,14 @@ def apply(
         Path | None,
         typer.Option("--qa-bank", help="Path to Q&A bank JSON (defaults to QA_BANK_PATH)."),
     ] = None,
+    session_file: Annotated[
+        Path | None,
+        typer.Option("--session-file", help="Cookie store JSON path (defaults to SESSION_STATE_PATH)."),
+    ] = None,
+    no_persist_session: Annotated[
+        bool,
+        typer.Option("--no-persist-session", help="Disable restoring/saving SSO cookies JSON for this run."),
+    ] = False,
     resume: Annotated[
         str | None,
         typer.Option("--resume", help="Explicit resume variant label override."),
@@ -1317,6 +1490,8 @@ def apply(
             interactive=interactive,
             learn=learn,
             qa_bank_path=qa_bank,
+            session_state_path=session_file,
+            persist_session=not no_persist_session,
             tracker_db_path=tracker_db,
             force=force,
             confirm_status=confirm_status,

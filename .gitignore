@@ -7,6 +7,10 @@ data/qa_bank.json
 data/resumes/
 data/resume
 data/browser_profile/
+data/browser_sessions/
+data/*cookies*.json
+data/*session*.json
+data/*storage_state*.json
 data/runs/
 data/*.db
 *.db

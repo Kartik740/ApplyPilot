@@ -52,6 +52,8 @@ class PersonalInfo(_StrictModel):
     last_name: str = Field(min_length=1)
     email: str = Field(min_length=3)
     phone: str = Field(min_length=5)
+    address: str = ""
+    gender: str = ""
     city: str = Field(min_length=1)
     state: str = Field(min_length=1)
     country: str = Field(min_length=1)

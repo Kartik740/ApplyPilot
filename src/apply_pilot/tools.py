@@ -13,6 +13,7 @@ os.environ.setdefault("ANONYMIZED_TELEMETRY", "false")
 
 from browser_use import ActionResult, Tools
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
 from apply_pilot.dom_scripts import (
@@ -30,6 +31,11 @@ from apply_pilot.schemas import (
     InterventionCategory,
     JobContext,
 )
+from apply_pilot.session_store import (
+    BrowserSessionStore,
+    extract_registrable_domain,
+    save_browser_session,
+)
 
 console = Console()
 
@@ -42,6 +48,8 @@ class AgentRunState:
     job_context: JobContext | None = None
     memory_hits: list[str] = field(default_factory=list)
     selected_resume: SelectedResume | None = None
+    target_url: str = ""
+    restored_domains: set[str] = field(default_factory=set)
 
     def record_memory_hit(self, field_key: str) -> None:
         cleaned = field_key.strip()
@@ -74,6 +82,7 @@ def build_agent_tools(
     profile: CandidateProfile | None = None,
     explicit_resume_label: str | None = None,
     browser: Any = None,
+    session_store: BrowserSessionStore | None = None,
     interactive: bool = True,
     headless: bool = False,
 ) -> Tools:
@@ -95,6 +104,30 @@ def build_agent_tools(
         field_name: str | None = None,
     ) -> ActionResult:
         if not allow_prompt:
+            if category == "login_or_2fa" and session_store is not None:
+                affected_domains: set[str] = set()
+                if state.target_url:
+                    d = extract_registrable_domain(state.target_url)
+                    if d:
+                        affected_domains.add(d)
+                if browser is not None:
+                    try:
+                        cur_url = await _cdp_eval(browser, "location.href", await_promise=False)
+                        if isinstance(cur_url, str) and cur_url:
+                            d = extract_registrable_domain(cur_url)
+                            if d:
+                                affected_domains.add(d)
+                    except Exception:
+                        pass
+                if affected_domains:
+                    purged = session_store.purge_domains(affected_domains)
+                    if purged > 0:
+                        console.print(
+                            f"[yellow]Saved session for {escape(', '.join(sorted(affected_domains)))} "
+                            f"appears expired/invalidated by portal; auto-cleaned {purged} stale cookies "
+                            "from session store.[/yellow]"
+                        )
+
             state.interventions.append(
                 HumanInterventionLog(
                     category=category,
@@ -112,6 +145,30 @@ def build_agent_tools(
                     "stopped_before_submit=true."
                 )
             )
+
+        affected_domains: set[str] = set()
+        if category == "login_or_2fa" and session_store is not None:
+            if state.target_url:
+                d = extract_registrable_domain(state.target_url)
+                if d:
+                    affected_domains.add(d)
+            if browser is not None:
+                try:
+                    cur_url = await _cdp_eval(browser, "location.href", await_promise=False)
+                    if isinstance(cur_url, str) and cur_url:
+                        d = extract_registrable_domain(cur_url)
+                        if d:
+                            affected_domains.add(d)
+                except Exception:
+                    pass
+            if affected_domains:
+                purged = session_store.purge_domains(affected_domains)
+                if purged > 0:
+                    console.print(
+                        f"[yellow]Saved session for {escape(', '.join(sorted(affected_domains)))} "
+                        f"appears expired/invalidated by portal; auto-cleaned {purged} stale cookies "
+                        "from session store.[/yellow]"
+                    )
 
         lines = [f"[bold]Category:[/bold] {category}"]
         if field_name:
@@ -163,6 +220,26 @@ def build_agent_tools(
 
         if normalized == "" or normalized == "done":
             logged = "done"
+            if category == "login_or_2fa" and browser is not None and session_store is not None:
+                replace_set = set(affected_domains)
+                try:
+                    final_url = await _cdp_eval(browser, "location.href", await_promise=False)
+                    if isinstance(final_url, str) and final_url:
+                        d = extract_registrable_domain(final_url)
+                        if d:
+                            replace_set.add(d)
+                except Exception:
+                    pass
+                saved_count, domain_count = await save_browser_session(
+                    browser,
+                    session_store,
+                    replace_domains=replace_set or None,
+                    force_reset_saved_at=True,
+                )
+                if saved_count > 0:
+                    console.print(
+                        f"[green]Saved {saved_count} session cookies across {domain_count} domain(s).[/green]"
+                    )
             guidance = (
                 "The human operator indicated they resolved the blocker directly in Chrome "
                 "(or completed the action). Re-inspect the current page state and continue "

@@ -84,6 +84,9 @@ class Settings(BaseSettings):
     agent_max_context_chars: int = Field(default=48000, ge=0)
 
     browser_profile_dir: Path = Path("./data/browser_profile")
+    session_state_path: Path = Path("./data/browser_sessions/cookies.json")
+    session_cookie_ttl_hours: float = Field(default=24.0, gt=0.0)
+    session_idle_prune_days: int = Field(default=30, gt=0)
     profile_path: Path = Path("./data/profile.json")
     qa_bank_path: Path = Path("./data/qa_bank.json")
     tracker_db_path: Path = Path("./data/applications.db")
