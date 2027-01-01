@@ -946,7 +946,20 @@ def validate(
             else "[red]Missing (set LLM_BASE_URL)[/red]",
         )
     fb_provider = settings.effective_fallback_provider()
-    if fb_provider and settings.llm_fallback_model:
+    try:
+        chain = settings.parse_fallback_chain()
+    except ValueError as exc:
+        console.print(f"[bold red]Fallback chain error:[/bold red]\n{escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    if settings.llm_fallback_chain:
+        chain_parts = []
+        for p, m in chain:
+            key_ok = settings.get_api_key(p) is not None
+            suffix = "" if key_ok else f" [yellow](missing {settings.api_key_env_var(p)})[/yellow]"
+            chain_parts.append(f"{escape(p)}|{escape(m)}{suffix}")
+        table.add_row("LLM Fallback Chain", ", ".join(chain_parts) if chain_parts else "none")
+    elif fb_provider and settings.llm_fallback_model:
         fb_key_env = settings.api_key_env_var(fb_provider)
         fb_key_ok = settings.get_api_key(fb_provider) is not None
         fb_status = f"{fb_provider} / {settings.llm_fallback_model}"
@@ -956,14 +969,25 @@ def validate(
             fb_status += f" [yellow](WARNING: {fb_key_env} not set!)[/yellow]"
         table.add_row("Fallback Provider / Model", fb_status)
     else:
-        table.add_row("Fallback Provider / Model", "none")
+        table.add_row("LLM Fallback Chain", "none")
+
+    effective_pace = settings.get_min_request_interval(settings.llm_provider)
+    pace_mode = (
+        f"manual ({effective_pace}s)"
+        if settings.llm_min_request_interval_sec > 0
+        else (f"auto ({effective_pace}s)" if settings.llm_auto_pace else "off")
+    )
     table.add_row(
         "LLM Resilience",
         escape(
             f"retries={settings.llm_max_retries}, base={settings.llm_retry_base_delay_sec}s, "
-            f"max_wait={settings.llm_max_retry_wait_sec}s, "
-            f"min_interval={settings.llm_min_request_interval_sec}s"
+            f"max_wait={settings.llm_max_retry_wait_sec}s, fast_failover={settings.llm_fast_failover_wait_sec}s, "
+            f"pacing={pace_mode}"
         ),
+    )
+    table.add_row(
+        "Max Context Chars",
+        str(settings.agent_max_context_chars) if settings.agent_max_context_chars > 0 else "disabled",
     )
     table.add_row(
         f"API Key ({key_env})",

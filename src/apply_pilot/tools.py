@@ -1,4 +1,4 @@
-"""Agent tools registered with browser-use 1.0 Tools (ask_human, save_job_context, lookup_qa_memory)."""
+"""Agent tools registered with browser-use 1.0 Tools (human escalation, memory, and deterministic DOM tools)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,13 @@ from browser_use import ActionResult, Tools
 from rich.console import Console
 from rich.panel import Panel
 
+from apply_pilot.dom_scripts import (
+    build_click_nav_js,
+    build_fill_fields_js,
+    build_inspect_form_js,
+    is_terminal_submit_label,
+    truncate_json_payload,
+)
 from apply_pilot.qa_memory import QAMemoryStore, normalize_company
 from apply_pilot.resume_router import SelectedResume, select_best_resume
 from apply_pilot.schemas import (
@@ -42,12 +49,31 @@ class AgentRunState:
             self.memory_hits.append(cleaned)
 
 
+async def _cdp_eval(browser: Any, expression: str, *, await_promise: bool = True) -> Any:
+    cdp = browser._cdp()  # noqa: SLF001 - verified browser-use 1.0.12 CDP helper
+    resp = await asyncio.to_thread(
+        cdp,
+        "Runtime.evaluate",
+        expression=expression,
+        returnByValue=True,
+        awaitPromise=await_promise,
+    )
+    if not isinstance(resp, dict):
+        return None
+    if "exceptionDetails" in resp:
+        details = resp["exceptionDetails"]
+        msg = details.get("text", "JavaScript evaluation error") if isinstance(details, dict) else str(details)
+        raise RuntimeError(msg)
+    return resp.get("result", {}).get("value")
+
+
 def build_agent_tools(
     state: AgentRunState,
     *,
     qa_store: QAMemoryStore | None = None,
     profile: CandidateProfile | None = None,
     explicit_resume_label: str | None = None,
+    browser: Any = None,
     interactive: bool = True,
     headless: bool = False,
 ) -> Tools:
@@ -100,7 +126,6 @@ def build_agent_tools(
             "  • Type 'abort' to stop this run immediately[/dim]"
         )
 
-        # Subtle terminal alert so the operator notices if tabbed away.
         print("\a", end="", flush=True)
         console.print()
         console.print(
@@ -161,9 +186,9 @@ def build_agent_tools(
             logged = cleaned
             guidance = (
                 f"The human operator provided this exact value: {cleaned!r}. "
-                "Fill it into the requested field using proper input/change events (never "
-                "naive el.value assignment alone), confirm it appears on screen, and continue. "
-                "Record it in filled_fields. Remember: NEVER click any final Submit button."
+                "Fill it into the requested field using fill_form_fields (or proper input/change "
+                "events), confirm it appears on screen, and continue. Record it in filled_fields. "
+                "Remember: NEVER click any final Submit button."
             )
 
         state.interventions.append(
@@ -179,7 +204,7 @@ def build_agent_tools(
     @tools.action(
         "Save the extracted Job Description context (company, role_title, location, "
         "key_requirements, summary) once while the JD is visible, before navigating away. "
-        "Also returns any company-specific Q&A memory entries found for that company."
+        "Also returns the routed resume path and any company-specific Q&A memory entries."
     )
     async def save_job_context(
         company: str,
@@ -244,9 +269,7 @@ def build_agent_tools(
         company: str | None = None,
     ) -> ActionResult:
         if qa_store is None:
-            return ActionResult(
-                extracted_content="Q&A memory bank is disabled for this run."
-            )
+            return ActionResult(extracted_content="Q&A memory bank is disabled for this run.")
 
         effective_company = (
             company.strip()
@@ -285,6 +308,84 @@ def build_agent_tools(
                 + json.dumps(payload, ensure_ascii=False)
             )
         )
+
+    if browser is not None:
+
+        @tools.action(
+            "Inspect all visible form fields, current autofilled values, dropdown options, "
+            "validation errors, stepper stages, and navigation buttons on the current page "
+            "(including same-origin iframes) in ONE fast call. Prefer this over writing raw js()."
+        )
+        async def inspect_page_form(
+            include_jd: bool = False,
+            max_chars: int = 5500,
+        ) -> ActionResult:
+            safe_cap = max(256, min(max_chars, 20000))
+            try:
+                raw = await _cdp_eval(
+                    browser,
+                    build_inspect_form_js(include_jd=include_jd, max_chars=safe_cap),
+                    await_promise=False,
+                )
+                if isinstance(raw, dict):
+                    return ActionResult(extracted_content=truncate_json_payload(raw, max_chars=safe_cap))
+                return ActionResult(extracted_content=str(raw or "{}")[:safe_cap])
+            except Exception as exc:
+                return ActionResult(error=f"inspect_page_form failed: {exc}")
+
+        @tools.action(
+            "Batch-fill multiple form fields on the current stage in ONE call using React-safe "
+            "native value setters and bubbling input/change/blur events. Pass entries like "
+            "[{'selector': '#first_name', 'value': 'Aarav', 'kind': 'auto'}]. Skip file inputs "
+            "(use upload_file directly for PDF uploads) and skip fields already accurately autofilled."
+        )
+        async def fill_form_fields(
+            entries: list[dict[str, str | bool]],
+        ) -> ActionResult:
+            if not entries:
+                return ActionResult(extracted_content="No entries provided to fill_form_fields.")
+            try:
+                res = await _cdp_eval(
+                    browser,
+                    build_fill_fields_js(entries),
+                    await_promise=True,
+                )
+                return ActionResult(extracted_content=json.dumps(res, ensure_ascii=False))
+            except Exception as exc:
+                return ActionResult(error=f"fill_form_fields failed: {exc}")
+
+        @tools.action(
+            "Click a safe navigation button/link (e.g., 'Apply for this Job', 'Save and Continue', "
+            "'Next', 'Review Application'). Programmatically REFUSES to click any terminal Submit button."
+        )
+        async def click_nav_button(
+            button_text: str,
+            selector: str | None = None,
+        ) -> ActionResult:
+            if is_terminal_submit_label(button_text):
+                return ActionResult(
+                    error=(
+                        f"BLOCKED: Terminal submit button detected ({button_text!r}) — "
+                        "stop now and finish with status='ready_for_review'."
+                    )
+                )
+            try:
+                res = await _cdp_eval(
+                    browser,
+                    build_click_nav_js(button_text, selector=selector),
+                    await_promise=True,
+                )
+                if isinstance(res, dict) and res.get("status") == "blocked_terminal_submit":
+                    blocked_text = res.get("text") or button_text
+                    return ActionResult(
+                        error=(
+                            f"BLOCKED: Terminal submit button detected ({blocked_text!r}) — "
+                            "stop now and finish with status='ready_for_review'."
+                        )
+                    )
+                return ActionResult(extracted_content=json.dumps(res, ensure_ascii=False))
+            except Exception as exc:
+                return ActionResult(error=f"click_nav_button failed: {exc}")
 
     return tools
 

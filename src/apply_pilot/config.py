@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -33,6 +33,14 @@ PROVIDER_DEFAULT_BASE_URL: dict[LLMProvider, str] = {
     "openrouter": "https://openrouter.ai/api/v1",
     "groq": "https://api.groq.com/openai/v1",
 }
+
+PROVIDER_DEFAULT_PACE_SEC: dict[LLMProvider, float] = {
+    "google": 4.2,
+    "groq": 6.5,
+    "openrouter": 3.2,
+}
+
+VALID_LLM_PROVIDERS: frozenset[str] = frozenset(get_args(LLMProvider))
 
 
 class Settings(BaseSettings):
@@ -64,12 +72,16 @@ class Settings(BaseSettings):
     headless: bool = False
     browser_mode: BrowserMode = "chromium"
 
-    llm_max_retries: int = Field(default=4, ge=0, le=20)
+    llm_max_retries: int = Field(default=2, ge=0, le=20)
     llm_retry_base_delay_sec: float = Field(default=3.0, gt=0.0)
     llm_max_retry_wait_sec: float = Field(default=65.0, ge=1.0)
     llm_min_request_interval_sec: float = Field(default=0.0, ge=0.0)
+    llm_auto_pace: bool = True
+    llm_fast_failover_wait_sec: float = Field(default=15.0, ge=0.0)
+    llm_fallback_chain: str | None = None
     llm_fallback_provider: LLMProvider | None = None
     llm_fallback_model: str | None = None
+    agent_max_context_chars: int = Field(default=48000, ge=0)
 
     browser_profile_dir: Path = Path("./data/browser_profile")
     profile_path: Path = Path("./data/profile.json")
@@ -85,6 +97,7 @@ class Settings(BaseSettings):
         "groq_api_key",
         "openai_compatible_api_key",
         "llm_base_url",
+        "llm_fallback_chain",
         "llm_fallback_provider",
         "llm_fallback_model",
         mode="before",
@@ -93,6 +106,13 @@ class Settings(BaseSettings):
     def _empty_str_to_none(cls, value: object) -> object:
         if isinstance(value, str) and value.strip() == "":
             return None
+        return value
+
+    @field_validator("agent_max_context_chars")
+    @classmethod
+    def _validate_max_context_chars(cls, value: int) -> int:
+        if value != 0 and value < 8000:
+            raise ValueError("AGENT_MAX_CONTEXT_CHARS must be 0 (disabled) or >= 8000.")
         return value
 
     def get_api_key(self, provider: LLMProvider | None = None) -> str | None:
@@ -145,6 +165,47 @@ class Settings(BaseSettings):
         if not self.llm_fallback_model:
             return None
         return self.llm_fallback_provider or self.llm_provider
+
+    def parse_fallback_chain(self) -> list[tuple[LLMProvider, str]]:
+        """Parse `LLM_FALLBACK_CHAIN` (`provider|model,...`), falling back to single-pair settings."""
+        if self.llm_fallback_chain:
+            entries: list[tuple[LLMProvider, str]] = []
+            for raw_item in self.llm_fallback_chain.split(","):
+                item = raw_item.strip()
+                if not item:
+                    continue
+                if "|" not in item:
+                    raise ValueError(
+                        f"Invalid LLM_FALLBACK_CHAIN entry {item!r}: expected 'provider|model'."
+                    )
+                raw_provider, raw_model = item.split("|", 1)
+                provider = raw_provider.strip().lower()
+                model = raw_model.strip()
+                if provider not in VALID_LLM_PROVIDERS:
+                    allowed = ", ".join(sorted(VALID_LLM_PROVIDERS))
+                    raise ValueError(
+                        f"Unknown provider {raw_provider!r} in LLM_FALLBACK_CHAIN. Allowed: {allowed}"
+                    )
+                if not model:
+                    raise ValueError(
+                        f"Empty model name in LLM_FALLBACK_CHAIN entry {item!r}."
+                    )
+                entries.append((provider, model))  # type: ignore[arg-type]
+            return entries
+
+        fb_provider = self.effective_fallback_provider()
+        if fb_provider and self.llm_fallback_model:
+            return [(fb_provider, self.llm_fallback_model.strip())]
+        return []
+
+    def get_min_request_interval(self, provider: LLMProvider | None = None) -> float:
+        """Return effective pacing interval (seconds) for `provider`."""
+        if self.llm_min_request_interval_sec > 0:
+            return self.llm_min_request_interval_sec
+        if self.llm_auto_pace:
+            target = provider if provider is not None else self.llm_provider
+            return PROVIDER_DEFAULT_PACE_SEC.get(target, 0.0)
+        return 0.0
 
 
 def load_settings(**overrides: object) -> Settings:

@@ -842,10 +842,12 @@ async def run_application_async(
         qa_store=qa_store,
         profile=profile,
         explicit_resume_label=resume_label,
+        browser=browser,
         interactive=interactive,
         headless=settings.headless,
     )
 
+    max_ctx = settings.agent_max_context_chars if settings.agent_max_context_chars > 0 else None
     agent = Agent(
         task=build_task_prompt(
             url=validated_url,
@@ -861,6 +863,7 @@ async def run_application_async(
         output_model_schema=ApplicationReport,
         extend_system_message=build_system_message(),
         workspace=run_dir,
+        max_context_chars=max_ctx,
         judge=settings.enable_judge,
     )
 

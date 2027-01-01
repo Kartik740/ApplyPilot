@@ -1,4 +1,4 @@
-"""Multi-provider LLM factory wrapping browser-use 1.0 models with resilience and fallback."""
+"""Multi-provider LLM factory building a cooldown-aware ResilientModel pool."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from apply_pilot.config import LLMProvider, Settings
-from apply_pilot.llm_resilience import ResilientLLMTelemetry, ResilientModel
+from apply_pilot.llm_resilience import CandidateEntry, ResilientLLMTelemetry, ResilientModel
 
 console = Console()
 
@@ -60,7 +60,7 @@ def create_raw_llm(
 
 
 def create_resilient_llm(settings: Settings) -> tuple[ResilientModel, ResilientLLMTelemetry]:
-    """Instantiate a Pydantic AI Model wrapped with pacing, retries, vision fallback, and cross-provider fallback."""
+    """Build a cooldown-aware ResilientModel pool from primary + fallback chain/pair."""
     primary_provider = settings.llm_provider
     primary_model_name = settings.llm_model
 
@@ -68,14 +68,21 @@ def create_resilient_llm(settings: Settings) -> tuple[ResilientModel, ResilientL
     primary_model = primary_chat.pydantic_model()
     extra_settings = primary_chat.model_settings() or None
 
-    fb_provider = settings.effective_fallback_provider()
-    fb_model_name = settings.llm_fallback_model
-    fallback_factory = None
-    if (
-        fb_provider is not None
-        and fb_model_name is not None
-        and (fb_provider, fb_model_name) != (primary_provider, primary_model_name)
-    ):
+    candidates: list[CandidateEntry] = [
+        CandidateEntry(
+            provider=primary_provider,
+            model_name=primary_model_name,
+            model=primary_model,
+            min_request_interval=settings.get_min_request_interval(primary_provider),
+            extra_model_settings=extra_settings,
+        )
+    ]
+    seen_pairs: set[tuple[str, str]] = {(primary_provider, primary_model_name)}
+
+    for fb_provider, fb_model_name in settings.parse_fallback_chain():
+        pair = (fb_provider, fb_model_name)
+        if pair in seen_pairs:
+            continue
         fb_key = settings.get_api_key(fb_provider)
         fb_base_ok = (
             fb_provider not in ("openrouter", "groq", "openai_compatible")
@@ -83,25 +90,32 @@ def create_resilient_llm(settings: Settings) -> tuple[ResilientModel, ResilientL
         )
         if not fb_key:
             console.print(
-                f"[yellow]Warning: Fallback {escape(fb_provider)} / {escape(fb_model_name)} "
-                f"is configured, but {escape(settings.api_key_env_var(fb_provider))} is missing. "
-                "Fallback disabled for this run.[/yellow]"
+                f"[yellow]Warning: Fallback {escape(fb_provider)}/{escape(fb_model_name)} "
+                f"skipped because {escape(settings.api_key_env_var(fb_provider))} is missing.[/yellow]"
             )
-        elif not fb_base_ok:
+            continue
+        if not fb_base_ok:
             console.print(
-                f"[yellow]Warning: Fallback {escape(fb_provider)} / {escape(fb_model_name)} "
-                "is missing LLM_BASE_URL. Fallback disabled for this run.[/yellow]"
+                f"[yellow]Warning: Fallback {escape(fb_provider)}/{escape(fb_model_name)} "
+                "skipped because LLM_BASE_URL is missing.[/yellow]"
             )
-        else:
-            def _build_fallback() -> tuple[str, Any]:
-                fb_chat = create_raw_llm(
-                    settings,
-                    provider_override=fb_provider,
-                    model_override=fb_model_name,
-                )
-                return fb_provider, fb_chat.pydantic_model()
+            continue
 
-            fallback_factory = _build_fallback
+        def _make_factory(p: LLMProvider, m: str) -> Any:
+            def _build() -> Any:
+                return create_raw_llm(settings, provider_override=p, model_override=m).pydantic_model()
+
+            return _build
+
+        candidates.append(
+            CandidateEntry(
+                provider=fb_provider,
+                model_name=fb_model_name,
+                factory=_make_factory(fb_provider, fb_model_name),
+                min_request_interval=settings.get_min_request_interval(fb_provider),
+            )
+        )
+        seen_pairs.add(pair)
 
     telemetry = ResilientLLMTelemetry(
         active_provider=primary_provider,
@@ -114,15 +128,14 @@ def create_resilient_llm(settings: Settings) -> tuple[ResilientModel, ResilientL
         max_retries=settings.llm_max_retries,
         base_delay=settings.llm_retry_base_delay_sec,
         max_wait=settings.llm_max_retry_wait_sec,
-        min_request_interval=settings.llm_min_request_interval_sec,
-        fallback_factory=fallback_factory,
-        fallback_provider_name=fb_provider or "",
+        fast_failover_wait_sec=settings.llm_fast_failover_wait_sec,
+        candidates=candidates,
         extra_model_settings=extra_settings,
     )
     return wrapped, telemetry
 
 
 def create_llm(settings: Settings) -> ResilientModel:
-    """Instantiate the configured, resilience-wrapped LLM ready for browser-use Agent."""
+    """Instantiate the configured, resilience-wrapped LLM pool ready for browser-use Agent."""
     wrapped, _ = create_resilient_llm(settings)
     return wrapped
