@@ -1,4 +1,4 @@
-"""Local browser-use 1.0 runner with resilience, multi-resume routing, screenshots, and tracking."""
+"""Local browser-use 1.0 runner with resilience, multi-resume routing, DOM completion audit, and tracking."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from typing import Any
 os.environ.setdefault("ANONYMIZED_TELEMETRY", "false")
 
 from browser_use import Agent, Browser
+from pydantic import BaseModel, Field
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
@@ -39,6 +40,97 @@ from apply_pilot.tools import AgentRunState, build_agent_tools
 from apply_pilot.tracker import ApplicationRecord, ApplicationStatus, ApplicationTracker
 
 console = Console()
+
+_COMPLETION_AUDIT_JS = r"""
+(() => {
+  const isVisible = (el) => {
+    if (!el || el.disabled) return false;
+    if ((el.getAttribute && el.getAttribute("aria-disabled")) === "true") return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") === 0) {
+      return false;
+    }
+    return el.getClientRects().length > 0;
+  };
+  const labelOf = (el) => (
+    el.innerText || el.textContent || el.value || el.getAttribute("aria-label") || ""
+  ).replace(/\s+/g, " ").trim();
+
+  const submitExact = /^(submit|submit application|send application|complete application|confirm\s*&\s*apply|finish\s*&\s*apply)$/i;
+  const submitPhrase = /(submit application|send application|complete application|confirm\s*&\s*apply|finish\s*&\s*apply)/i;
+  const navExact = /^(next|continue|save and continue|save\s*&\s*continue|proceed|review|review application|review\s*&\s*submit)$/i;
+  const navPhrase = /(save and continue|save\s*&\s*continue|review application|review\s*&\s*submit)/i;
+
+  const docs = [document];
+  for (const frame of Array.from(document.querySelectorAll("iframe"))) {
+    try {
+      if (frame.contentDocument) docs.push(frame.contentDocument);
+    } catch (_) {}
+  }
+
+  let hasTerminalSubmit = false;
+  let hasForwardNav = false;
+  let validationErrors = 0;
+  let remainingLabels = [];
+
+  for (const doc of docs) {
+    const controls = Array.from(doc.querySelectorAll('button, input[type="submit"], input[type="button"], a[role="button"], [role="button"]'));
+    for (const el of controls) {
+      if (!isVisible(el)) continue;
+      const txt = labelOf(el);
+      if (!txt) continue;
+      if (submitExact.test(txt) || submitPhrase.test(txt)) {
+        hasTerminalSubmit = true;
+      } else if (navExact.test(txt) || navPhrase.test(txt)) {
+        hasForwardNav = true;
+      }
+    }
+
+    const alerts = Array.from(doc.querySelectorAll('[role="alert"], .error, .field-error, .error-banner, [aria-invalid="true"]'));
+    for (const el of alerts) {
+      if (!isVisible(el)) continue;
+      if (el.getAttribute("aria-invalid") === "true" || labelOf(el).length > 0) {
+        validationErrors += 1;
+      }
+    }
+
+    const activeStep = doc.querySelector('[aria-current="step"], .step-pill.active, [class*="step"][class*="active"]');
+    if (activeStep && activeStep.parentElement) {
+      const siblings = Array.from(activeStep.parentElement.children);
+      const activeIdx = siblings.indexOf(activeStep);
+      if (activeIdx >= 0) {
+        for (let i = activeIdx + 1; i < siblings.length; i++) {
+          const sib = siblings[i];
+          if (!isVisible(sib)) continue;
+          const cls = (sib.className || "").toString().toLowerCase();
+          if (cls.includes("done") || cls.includes("complete")) continue;
+          const t = labelOf(sib);
+          if (t && t.length <= 60) remainingLabels.push(t);
+        }
+      }
+    }
+  }
+
+  remainingLabels = Array.from(new Set(remainingLabels));
+  return {
+    has_terminal_submit: hasTerminalSubmit,
+    has_forward_nav: hasForwardNav,
+    stepper_has_remaining: remainingLabels.length > 0,
+    remaining_stepper_labels: remainingLabels,
+    visible_validation_errors: validationErrors
+  };
+})()
+""".strip()
+
+
+class DOMCompletionAudit(BaseModel):
+    """Read-only CDP DOM audit snapshot of the page when the agent stopped."""
+
+    has_terminal_submit: bool = False
+    has_forward_nav: bool = False
+    stepper_has_remaining: bool = False
+    remaining_stepper_labels: list[str] = Field(default_factory=list)
+    visible_validation_errors: int = 0
 
 
 class DuplicateApplicationError(RuntimeError):
@@ -71,7 +163,6 @@ def _build_browser(
 ) -> Browser:
     """Instantiate a local browser-use 1.0 Browser respecting Chrome 136+ rules."""
     if browser_mode == "chrome":
-        # Never pass user_data_dir or headless when attaching to the user's open Chrome.
         return Browser("chrome", keep_alive=True)
 
     resolved_dir = browser_profile_dir.expanduser().resolve()
@@ -117,6 +208,11 @@ def _build_execution_meta(
     duration_val = getattr(result, "duration_s", None)
     cost_val = getattr(result, "cost_usd", None)
 
+    active_provider = (
+        llm_telemetry.active_provider
+        if llm_telemetry and llm_telemetry.active_provider
+        else settings.llm_provider
+    )
     active_model = (
         llm_telemetry.active_model
         if llm_telemetry and llm_telemetry.active_model
@@ -124,7 +220,7 @@ def _build_execution_meta(
     )
 
     return RunExecutionMeta(
-        provider=settings.llm_provider,
+        provider=active_provider,
         model=active_model,
         steps=_safe_int(getattr(result, "steps", None)),
         duration_seconds=float(duration_val) if isinstance(duration_val, (int, float)) else None,
@@ -139,6 +235,102 @@ def _build_execution_meta(
         retry_count=llm_telemetry.retry_count if llm_telemetry else 0,
         rate_limit_wait_seconds=round(llm_telemetry.rate_limit_wait_seconds, 2) if llm_telemetry else 0.0,
         fallback_used=llm_telemetry.fallback_triggered if llm_telemetry else False,
+        vision_fallback_used=llm_telemetry.vision_fallback_triggered if llm_telemetry else False,
+    )
+
+
+async def _run_dom_completion_audit(browser: Browser) -> DOMCompletionAudit:
+    """Run a compact read-only CDP DOM check without crashing if the browser disconnected."""
+    try:
+        cdp = browser._cdp()  # noqa: SLF001 - verified browser-use 1.0.12 CDP helper
+        resp = await asyncio.to_thread(
+            cdp,
+            "Runtime.evaluate",
+            expression=_COMPLETION_AUDIT_JS,
+            returnByValue=True,
+        )
+        value = resp.get("result", {}).get("value") if isinstance(resp, dict) else None
+        if isinstance(value, dict):
+            return DOMCompletionAudit.model_validate(value)
+    except Exception as exc:
+        console.print(f"[dim]Note: DOM completion audit skipped ({escape(str(exc))}).[/dim]")
+    return DOMCompletionAudit()
+
+
+def _audit_completion_state(
+    dom_audit: DOMCompletionAudit,
+    report: ApplicationReport,
+    steps: int | None,
+    max_steps: int,
+) -> ApplicationReport:
+    """Deterministically downgrade premature `ready_for_review` reports and capture remaining stages."""
+    if report.status == "incomplete":
+        merged_remaining = list(report.remaining_stages)
+        seen = {s.strip().lower() for s in merged_remaining}
+        for label in dom_audit.remaining_stepper_labels:
+            clean = label.strip()
+            if clean and clean.lower() not in seen:
+                merged_remaining.append(clean)
+                seen.add(clean.lower())
+        return report.model_copy(
+            update={
+                "reached_final_review": False,
+                "remaining_stages": merged_remaining,
+                "stop_reason": report.stop_reason or "incomplete_navigation",
+            }
+        )
+
+    if report.status != "ready_for_review":
+        return report
+
+    downgrade_reason: str | None = None
+    detail: str = ""
+
+    if isinstance(steps, int) and steps >= max_steps and not dom_audit.has_terminal_submit:
+        downgrade_reason = "max_steps_reached"
+        detail = f"step budget exhausted ({steps}/{max_steps} steps) with no terminal Submit button visible"
+    elif dom_audit.has_forward_nav and not dom_audit.has_terminal_submit:
+        downgrade_reason = "incomplete_navigation"
+        detail = "forward navigation button (Next/Continue/Review) is visible and no terminal Submit button is present"
+    elif report.remaining_stages or (dom_audit.stepper_has_remaining and not dom_audit.has_terminal_submit):
+        downgrade_reason = "incomplete_navigation"
+        detail = "portal stepper still has unvisited stages and no terminal Submit button is visible"
+    elif not report.reached_final_review and not dom_audit.has_terminal_submit:
+        downgrade_reason = "incomplete_navigation"
+        detail = "reached_final_review is false and no terminal Submit button is visible on page"
+
+    if downgrade_reason is None:
+        return report.model_copy(
+            update={
+                "reached_final_review": True if dom_audit.has_terminal_submit else report.reached_final_review,
+                "stop_reason": report.stop_reason or "reached_final_review",
+            }
+        )
+
+    merged_remaining = list(report.remaining_stages)
+    seen = {s.strip().lower() for s in merged_remaining}
+    for label in dom_audit.remaining_stepper_labels:
+        clean = label.strip()
+        if clean and clean.lower() not in seen:
+            merged_remaining.append(clean)
+            seen.add(clean.lower())
+
+    stage_label = report.current_stage or "unknown"
+    step_str = f"{steps}/{max_steps} steps" if isinstance(steps, int) else "unknown steps"
+    guard_note = (
+        f"[Verification Guard] Downgraded from ready_for_review to incomplete: "
+        f"stopped at stage '{stage_label}' ({step_str}); {detail}."
+    )
+    notes = f"{report.notes}\n{guard_note}".strip() if report.notes else guard_note
+
+    return report.model_copy(
+        update={
+            "status": "incomplete",
+            "reached_final_review": False,
+            "remaining_stages": merged_remaining,
+            "stop_reason": downgrade_reason,
+            "notes": notes,
+        }
     )
 
 
@@ -163,7 +355,12 @@ async def _capture_final_screenshot(browser: Browser, run_dir: Path) -> str:
         return ""
 
 
-def _extract_report(url: str, result: Any) -> ApplicationReport:
+def _extract_report(
+    url: str,
+    result: Any,
+    *,
+    max_steps: int | None = None,
+) -> ApplicationReport:
     """Extract a validated ApplicationReport from AgentHistoryList with safe fallback."""
     structured = getattr(result, "structured_output", None)
     if isinstance(structured, ApplicationReport):
@@ -183,6 +380,9 @@ def _extract_report(url: str, result: Any) -> ApplicationReport:
     status_attr = getattr(result, "status", "error")
     error_attr = getattr(result, "error", None)
     partial_attr = getattr(result, "partial", None)
+    steps_attr = _safe_int(getattr(result, "steps", None))
+    error_lower = str(error_attr).lower() if error_attr else ""
+
     notes_parts = [f"Agent ended with status='{status_attr}' without a valid ApplicationReport."]
     if error_attr:
         notes_parts.append(f"Error: {error_attr}")
@@ -190,6 +390,45 @@ def _extract_report(url: str, result: Any) -> ApplicationReport:
         notes_parts.append(f"Partial checkpoint: {partial_attr}")
     elif final_text:
         notes_parts.append(f"Raw output: {final_text[:1000]}")
+
+    is_auth_or_not_found = any(
+        tok in error_lower
+        for tok in (
+            "401",
+            "403",
+            "404",
+            "invalid api key",
+            "api_key_invalid",
+            "authentication",
+            "permission_denied",
+            "model not found",
+            "unauthenticated",
+        )
+    )
+    is_max_steps = (
+        status_attr == "max_steps"
+        or "usagelimitexceeded" in error_lower
+        or "request_limit" in error_lower
+        or (
+            not is_auth_or_not_found
+            and max_steps is not None
+            and steps_attr is not None
+            and steps_attr >= max_steps
+        )
+    )
+
+    if is_max_steps:
+        return ApplicationReport(
+            url=url,
+            status="incomplete",
+            filled_fields=[],
+            flagged_fields=[],
+            resume_uploaded=False,
+            stopped_before_submit=True,
+            notes=" ".join(notes_parts),
+            reached_final_review=False,
+            stop_reason="max_steps_reached",
+        )
 
     return ApplicationReport(
         url=url,
@@ -199,6 +438,7 @@ def _extract_report(url: str, result: Any) -> ApplicationReport:
         resume_uploaded=False,
         stopped_before_submit=True,
         notes=" ".join(notes_parts),
+        stop_reason="failed",
     )
 
 
@@ -228,6 +468,7 @@ def _print_summary(
     """Render a clean terminal summary of the application fill run."""
     status_style = {
         "ready_for_review": "bold green",
+        "incomplete": "bold yellow",
         "blocked_auth_or_captcha": "bold yellow",
         "failed": "bold red",
     }.get(report.status, "bold")
@@ -242,7 +483,8 @@ def _print_summary(
 
     header_lines = [
         f"URL: {escape(report.url)}",
-        f"Status: [{status_style}]{report.status}[/{status_style}]",
+        f"Status: [{status_style}]{report.status}[/{status_style}]"
+        + (f" ({escape(report.stop_reason)})" if report.stop_reason else ""),
         f"Resume Uploaded: {resume_text}    Stopped Before Submit: {submit_text}",
         f"Selected Resume: {escape(report.selected_resume_label)}"
         + (f" ({escape(report.selected_resume_path)})" if report.selected_resume_path else ""),
@@ -255,6 +497,8 @@ def _print_summary(
         header_lines.append("Q&A Memory Hits: " + escape(", ".join(report.qa_memory_hits)))
 
     metrics: list[str] = []
+    if meta.provider or meta.model:
+        metrics.append(f"Model: {escape(meta.provider)}/{escape(meta.model)}")
     if meta.steps is not None:
         metrics.append(f"Steps: {meta.steps}")
     if meta.duration_seconds is not None:
@@ -281,13 +525,29 @@ def _print_summary(
         if meta.rate_limit_wait_seconds > 0:
             res_bits.append(f"waited {meta.rate_limit_wait_seconds:.1f}s")
         if meta.fallback_used:
-            res_bits.append(f"Fallback: {escape(meta.model)}")
+            res_bits.append(f"Fallback: {escape(meta.provider)}/{escape(meta.model)}")
         metrics.append(" | ".join(res_bits))
+
+    if meta.vision_fallback_used:
+        metrics.append("Vision fallback: text-only")
 
     if metrics:
         header_lines.append(" | ".join(metrics))
 
     console.print()
+    if report.status == "incomplete":
+        rem_text = ", ".join(report.remaining_stages) if report.remaining_stages else "unknown"
+        console.print(
+            Panel(
+                f"[bold yellow]INCOMPLETE APPLICATION — Form NOT finished![/bold yellow]\n"
+                f"Stopped at stage: {stage_text}\n"
+                f"Remaining stages: {escape(rem_text)}\n"
+                "Review and finish remaining steps manually in Chrome before closing.",
+                title="Action Required",
+                border_style="bold yellow",
+            )
+        )
+
     console.print(Panel("\n".join(header_lines), title="ApplyPilot Run Summary", border_style="cyan"))
 
     ctx = report.job_context
@@ -465,16 +725,26 @@ async def _prompt_learn_interventions(
 async def _prompt_status_confirmation(
     tracker: ApplicationTracker,
     app_id: int,
-    default_status: str,
+    report_status: str,
 ) -> str:
     """Prompt the user to update the tracked application status after manual review."""
+    if report_status == "incomplete":
+        default_code = "i"
+        default_status: ApplicationStatus = "incomplete"
+    elif report_status in ("failed", "blocked_auth_or_captcha"):
+        default_code = "f"
+        default_status = "failed"
+    else:
+        default_code = "r"
+        default_status = "ready_for_review"
     try:
         raw = await asyncio.to_thread(
             input,
-            f"Mark application #{app_id} status? [s=submitted / r=ready_for_review / k=skipped / f=failed] (default: r): ",
+            f"Mark application #{app_id} status? "
+            f"[s=submitted / r=ready_for_review / i=incomplete / k=skipped / f=failed] (default: {default_code}): ",
         )
     except (EOFError, KeyboardInterrupt):
-        return default_status
+        return report_status
 
     choice = raw.strip().lower()
     mapping: dict[str, ApplicationStatus] = {
@@ -482,20 +752,22 @@ async def _prompt_status_confirmation(
         "submitted": "submitted",
         "r": "ready_for_review",
         "ready_for_review": "ready_for_review",
+        "i": "incomplete",
+        "incomplete": "incomplete",
         "k": "skipped",
         "skipped": "skipped",
         "f": "failed",
         "failed": "failed",
     }
     if not choice:
-        chosen: ApplicationStatus = "ready_for_review"
+        chosen: ApplicationStatus = default_status
     elif choice in mapping:
         chosen = mapping[choice]
     else:
         console.print(
-            f"[yellow]Unrecognized choice {escape(choice)!r}; keeping '{escape(default_status)}'.[/yellow]"
+            f"[yellow]Unrecognized choice {escape(choice)!r}; keeping '{escape(report_status)}'.[/yellow]"
         )
-        return default_status
+        return report_status
 
     tracker.update_status(app_id, chosen)
     console.print(f"[green]Updated application #{app_id} status ->[/green] {chosen}")
@@ -519,12 +791,11 @@ async def run_application_async(
     confirm_status: bool = True,
     resume_label: str | None = None,
 ) -> RunOutcome:
-    """Validate inputs, route resume, dedup-check SQLite, launch browser, run agent, screenshot & track."""
+    """Validate inputs, route resume, dedup-check SQLite, launch browser, run agent, audit, screenshot & track."""
     os.environ["ANONYMIZED_TELEMETRY"] = "true" if settings.anonymized_telemetry else "false"
 
     validated_url = validate_http_url(url)
     profile = load_profile(profile_path)
-    # Fail fast if --resume label is unknown before launching Chrome or creating LLM calls.
     initial_resume = select_best_resume(profile, job_context=None, explicit_label=resume_label)
     llm, llm_telemetry = create_resilient_llm(settings)
 
@@ -611,12 +882,16 @@ async def run_application_async(
             raise
 
         steps = getattr(result, "steps", None)
+        report = _extract_report(url=validated_url, result=result, max_steps=settings.max_steps)
+
+        dom_audit = DOMCompletionAudit()
         screenshot_path = ""
         if isinstance(steps, int) and steps > 0:
+            dom_audit = await _run_dom_completion_audit(browser)
+            report = _audit_completion_state(dom_audit, report, steps, settings.max_steps)
             screenshot_path = await _capture_final_screenshot(browser, run_dir)
 
         final_resume = state.selected_resume or initial_resume
-        report = _extract_report(url=validated_url, result=result)
         report = apply_runtime_state(
             report,
             runtime_interventions=state.interventions,

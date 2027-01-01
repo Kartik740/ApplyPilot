@@ -20,6 +20,7 @@ from apply_pilot.url_utils import canonicalize_url, normalize_company_role
 
 ApplicationStatus = Literal[
     "ready_for_review",
+    "incomplete",
     "submitted",
     "skipped",
     "blocked_auth_or_captcha",

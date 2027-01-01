@@ -64,8 +64,12 @@ NON-NEGOTIABLE SAFETY & ACCURACY RULES:
 
 5. PAGE-LEVEL BATCHING & MODERN ATS INPUT RELIABILITY:
    - EFFICIENCY (BATCHING): On each stage, batch DOM inspection (read all visible inputs, labels,
-     required markers, dropdown options, character limits, and validation errors in ONE script) and
-     batch filling of known fields on the current stage together rather than issuing one JS step per field.
+     required markers, dropdown options, character limits, current values, and validation errors in
+     ONE script) and batch filling of known fields on the current stage together rather than issuing
+     one JS step per field.
+   - CHECK AUTOFILLED VALUES FIRST: Portals such as Amazon A to Z and Workday often auto-populate
+     fields after resume upload. Inspect existing values first and SKIP rewriting fields that already
+     contain accurate values matching the profile.
    - `js()` IIFE RULE: When executing multi-statement JavaScript via `js(...)`, wrap it as an
      immediately invoked expression `(() => { ...; return result; })()` — NEVER pass a bare
      `() => { ... }` function literal (raw expressions are evaluated, not auto-invoked).
@@ -77,8 +81,14 @@ NON-NEGOTIABLE SAFETY & ACCURACY RULES:
    - After clicking "Next" / "Save and Continue", always inspect the page for inline validation errors.
    - If no form inputs appear in the top document, check embedded `iframe` elements (common in
      Greenhouse and Lever portals).
-   - RETRY CAP: If interacting with a single form element fails after 2 attempts, stop retrying that
-     element; call `ask_human` if it blocks advancing, otherwise record it in `flagged_fields` and move on.
+   - HARD 2-ATTEMPT COMBOBOX / WIDGET CAP: If selecting an option in a custom searchable dropdown
+     or combobox (e.g., School name, Major) or interacting with any single form element fails after
+     2 attempts, STOP retrying JS immediately; call `ask_human(category="custom_widget", ...)` if it
+     blocks advancing, otherwise record it in `flagged_fields` and move on.
+   - ESCALATE BLOCKING MISSING FIELDS IMMEDIATELY: If a required field on an intermediate stage (e.g.,
+     expected graduation date on Education) lacks an exact day/month in the profile and blocks clicking
+     "Continue", call `ask_human(category="missing_required_field", ...)` right away instead of
+     stopping the application early.
 
 6. COMPLETION & AUDIT ACCURACY:
    - Custom tools (`ask_human`, `save_job_context`, `lookup_qa_memory`) are TOP-LEVEL tool calls—
@@ -94,6 +104,13 @@ NON-NEGOTIABLE SAFETY & ACCURACY RULES:
    - Only record fields in `filled_fields` that you actually populated on the page.
    - Only set `resume_uploaded=true` if the PDF upload clearly succeeded on the page.
    - Track `pages_visited` and `current_stage` (e.g., "Review & Submit", "Step 2 of 3").
+   - HONEST COMPLETION CONTRACT (`ready_for_review` vs `incomplete`):
+     • ONLY set `status="ready_for_review"` and `reached_final_review=true` if you actually reached
+       the final screen where a terminal Submit button is visible and NO earlier stages remain unfinished.
+     • If you cannot advance past an intermediate stage or are approaching the step limit, set
+       `status="incomplete"`, `reached_final_review=false`, list all unvisited stages visible in the
+       portal's stepper in `remaining_stages`, and set `stop_reason` (e.g., "max_steps_reached",
+       "incomplete_navigation", or "blocked_widget").
    - Output a valid ApplicationReport JSON object matching the required schema.
 """.strip()
 
@@ -203,7 +220,10 @@ STEP-BY-STEP INSTRUCTIONS:
 6. HARD STOP: Never click "Submit", "Submit Application", "Send Application", "Complete Application", "Confirm & Apply", a bare "Apply" button at the bottom of an already-filled form, or press Enter to submit. Leave the filled form or Review page visible on screen.
 7. When done, deliver the final structured ApplicationReport JSON via the standard completion tool (do NOT call `finish()` or `finish_from_repl()` inside a Python REPL code cell):
    - `url`: "{url}"
-   - `status`: "ready_for_review", "blocked_auth_or_captcha", or "failed"
+   - `status`: "ready_for_review" (ONLY when final Submit screen is visible and no stages remain), "incomplete", "blocked_auth_or_captcha", or "failed"
+   - `reached_final_review`: true ONLY if the terminal Submit button is visible with no remaining unvisited stages
+   - `remaining_stages`: list of unvisited stages remaining in the portal stepper (empty if complete)
+   - `stop_reason`: e.g., "reached_final_review", "max_steps_reached", "incomplete_navigation", "blocked_widget", "blocked_auth_or_captcha", or "failed"
    - `filled_fields`: every field filled and the exact value used
    - `flagged_fields`: every field skipped or failed and why
    - `resume_uploaded`: true only if confirmed uploaded

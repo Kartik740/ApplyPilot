@@ -250,7 +250,7 @@ class ApplicationReport(BaseModel):
     """Structured audit report returned by the browser-use Agent."""
 
     url: str
-    status: Literal["ready_for_review", "blocked_auth_or_captcha", "failed"]
+    status: Literal["ready_for_review", "incomplete", "blocked_auth_or_captcha", "failed"]
     filled_fields: list[FieldActionLog] = Field(default_factory=list)
     flagged_fields: list[FlaggedField] = Field(default_factory=list)
     resume_uploaded: bool
@@ -265,6 +265,9 @@ class ApplicationReport(BaseModel):
     selected_resume_label: str = "default"
     selected_resume_path: str = ""
     screenshot_path: str = ""
+    reached_final_review: bool = False
+    remaining_stages: list[str] = Field(default_factory=list)
+    stop_reason: str = ""
 
 
 class RunExecutionMeta(BaseModel):
@@ -285,6 +288,7 @@ class RunExecutionMeta(BaseModel):
     retry_count: int = 0
     rate_limit_wait_seconds: float = 0.0
     fallback_used: bool = False
+    vision_fallback_used: bool = False
 
 
 def merge_human_interventions(

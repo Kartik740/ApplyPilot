@@ -81,6 +81,34 @@ class QAScopeOption(str, Enum):
     company = "company"
 
 
+class LLMProviderOption(str, Enum):
+    google = "google"
+    openai = "openai"
+    anthropic = "anthropic"
+    browser_use = "browser_use"
+    openrouter = "openrouter"
+    groq = "groq"
+    openai_compatible = "openai_compatible"
+
+
+def _apply_llm_overrides(
+    overrides: dict[str, object],
+    *,
+    provider: LLMProviderOption | None,
+    model: str | None,
+    fallback_provider: LLMProviderOption | None,
+    fallback_model: str | None,
+) -> None:
+    if provider is not None:
+        overrides["llm_provider"] = provider.value
+    if model is not None:
+        overrides["llm_model"] = model
+    if fallback_provider is not None:
+        overrides["llm_fallback_provider"] = fallback_provider.value
+    if fallback_model is not None:
+        overrides["llm_fallback_model"] = fallback_model
+
+
 def _make_single_file_handler(html_bytes: bytes, route_name: str) -> type[BaseHTTPRequestHandler]:
     allowed_paths = ("/", f"/{route_name}")
 
@@ -673,6 +701,10 @@ def queue_run(
     qa_bank: Annotated[Path | None, typer.Option("--qa-bank", help="Q&A bank JSON path.")] = None,
     db: Annotated[Path | None, typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH).")] = None,
     resume: Annotated[str | None, typer.Option("--resume", help="Explicit resume variant label override.")] = None,
+    provider: Annotated[LLMProviderOption | None, typer.Option("--provider", case_sensitive=False, help="Override LLM_PROVIDER.")] = None,
+    model: Annotated[str | None, typer.Option("--model", help="Override LLM_MODEL.")] = None,
+    fallback_provider: Annotated[LLMProviderOption | None, typer.Option("--fallback-provider", case_sensitive=False, help="Override LLM_FALLBACK_PROVIDER.")] = None,
+    fallback_model: Annotated[str | None, typer.Option("--fallback-model", help="Override LLM_FALLBACK_MODEL.")] = None,
     max_steps: Annotated[int | None, typer.Option("--max-steps", min=1, max=200, help="Override MAX_STEPS per job.")] = None,
     browser_mode: Annotated[BrowserModeOption | None, typer.Option("--browser-mode", case_sensitive=False, help="chromium or chrome.")] = None,
     limit: Annotated[int | None, typer.Option("--limit", min=1, help="Process at most N pending queue items.")] = None,
@@ -687,6 +719,13 @@ def queue_run(
         overrides["max_steps"] = max_steps
     if browser_mode is not None:
         overrides["browser_mode"] = browser_mode.value
+    _apply_llm_overrides(
+        overrides,
+        provider=provider,
+        model=model,
+        fallback_provider=fallback_provider,
+        fallback_model=fallback_model,
+    )
     settings = load_settings(**overrides)
 
     target_profile = profile if profile is not None else settings.profile_path
@@ -759,6 +798,9 @@ def queue_run(
                 q_status = "skipped"
             elif status_val == "failed":
                 q_status = "failed"
+            elif status_val == "incomplete":
+                q_status = "failed"
+                note_update = "incomplete"
             elif status_val == "blocked_auth_or_captcha":
                 q_status = "failed"
                 note_update = "blocked_auth_or_captcha"
@@ -895,13 +937,32 @@ def validate(
         "[green]Found[/green]" if env_exists else "[yellow]Not found (using defaults)[/yellow]",
     )
     table.add_row("LLM Provider / Model", f"{settings.llm_provider} / {settings.llm_model}")
+    active_base_url = settings.get_base_url(settings.llm_provider)
+    if active_base_url or settings.llm_provider == "openai_compatible":
+        table.add_row(
+            "LLM Base URL",
+            escape(active_base_url)
+            if active_base_url
+            else "[red]Missing (set LLM_BASE_URL)[/red]",
+        )
+    fb_provider = settings.effective_fallback_provider()
+    if fb_provider and settings.llm_fallback_model:
+        fb_key_env = settings.api_key_env_var(fb_provider)
+        fb_key_ok = settings.get_api_key(fb_provider) is not None
+        fb_status = f"{fb_provider} / {settings.llm_fallback_model}"
+        if fb_key_ok:
+            fb_status += f" [green]({fb_key_env} configured)[/green]"
+        else:
+            fb_status += f" [yellow](WARNING: {fb_key_env} not set!)[/yellow]"
+        table.add_row("Fallback Provider / Model", fb_status)
+    else:
+        table.add_row("Fallback Provider / Model", "none")
     table.add_row(
         "LLM Resilience",
         escape(
             f"retries={settings.llm_max_retries}, base={settings.llm_retry_base_delay_sec}s, "
             f"max_wait={settings.llm_max_retry_wait_sec}s, "
-            f"min_interval={settings.llm_min_request_interval_sec}s, "
-            f"fallback={settings.llm_fallback_model or 'none'}"
+            f"min_interval={settings.llm_min_request_interval_sec}s"
         ),
     )
     table.add_row(
@@ -993,6 +1054,22 @@ def test_local(
         str | None,
         typer.Option("--resume", help="Explicit resume variant label override."),
     ] = None,
+    provider: Annotated[
+        LLMProviderOption | None,
+        typer.Option("--provider", case_sensitive=False, help="Override LLM_PROVIDER."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Override LLM_MODEL."),
+    ] = None,
+    fallback_provider: Annotated[
+        LLMProviderOption | None,
+        typer.Option("--fallback-provider", case_sensitive=False, help="Override LLM_FALLBACK_PROVIDER."),
+    ] = None,
+    fallback_model: Annotated[
+        str | None,
+        typer.Option("--fallback-model", help="Override LLM_FALLBACK_MODEL."),
+    ] = None,
     max_steps: Annotated[
         int | None,
         typer.Option("--max-steps", min=1, max=200, help="Override MAX_STEPS for this run."),
@@ -1024,6 +1101,13 @@ def test_local(
     overrides: dict[str, object] = {}
     if max_steps is not None:
         overrides["max_steps"] = max_steps
+    _apply_llm_overrides(
+        overrides,
+        provider=provider,
+        model=model,
+        fallback_provider=fallback_provider,
+        fallback_model=fallback_model,
+    )
     settings = load_settings(**overrides)
 
     filename = (
@@ -1112,6 +1196,22 @@ def apply(
         bool,
         typer.Option("--force", help="Proceed even if this URL is already tracked in SQLite."),
     ] = False,
+    provider: Annotated[
+        LLMProviderOption | None,
+        typer.Option("--provider", case_sensitive=False, help="Override LLM_PROVIDER."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Override LLM_MODEL."),
+    ] = None,
+    fallback_provider: Annotated[
+        LLMProviderOption | None,
+        typer.Option("--fallback-provider", case_sensitive=False, help="Override LLM_FALLBACK_PROVIDER."),
+    ] = None,
+    fallback_model: Annotated[
+        str | None,
+        typer.Option("--fallback-model", help="Override LLM_FALLBACK_MODEL."),
+    ] = None,
     max_steps: Annotated[
         int | None,
         typer.Option("--max-steps", min=1, max=200, help="Override MAX_STEPS for this run."),
@@ -1158,6 +1258,13 @@ def apply(
         overrides["max_steps"] = max_steps
     if browser_mode is not None:
         overrides["browser_mode"] = browser_mode.value
+    _apply_llm_overrides(
+        overrides,
+        provider=provider,
+        model=model,
+        fallback_provider=fallback_provider,
+        fallback_model=fallback_model,
+    )
     settings = load_settings(**overrides)
 
     target_profile = profile if profile is not None else settings.profile_path
