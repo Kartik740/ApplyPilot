@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
 from dataclasses import dataclass
 from datetime import datetime
@@ -22,6 +23,12 @@ from rich.panel import Panel
 from rich.table import Table
 
 from apply_pilot.config import BrowserMode, Settings
+from apply_pilot.interaction import (
+    BridgeLogHandler,
+    CLIInteractionBridge,
+    InteractionBridge,
+    WebInteractionBridge,
+)
 from apply_pilot.llm_factory import create_resilient_llm
 from apply_pilot.llm_resilience import ResilientLLMTelemetry
 from apply_pilot.prompts import build_system_message, build_task_prompt
@@ -853,33 +860,45 @@ async def run_application_async(
     force: bool = False,
     confirm_status: bool = True,
     resume_label: str | None = None,
+    bridge: InteractionBridge | None = None,
 ) -> RunOutcome:
     """Validate inputs, route resume, dedup-check SQLite, launch browser, run agent, audit, screenshot & track."""
     os.environ["ANONYMIZED_TELEMETRY"] = "true" if settings.anonymized_telemetry else "false"
 
+    active_bridge: InteractionBridge = bridge if bridge is not None else CLIInteractionBridge()
+    is_web_bridge = not isinstance(active_bridge, CLIInteractionBridge)
+    if isinstance(active_bridge, WebInteractionBridge):
+        active_bridge.bind_loop()
+
+    def _emit_sync(event_type: str, payload: dict[str, Any]) -> None:
+        if is_web_bridge:
+            active_bridge.emit_threadsafe(event_type, payload)  # type: ignore[arg-type]
+
     validated_url = validate_http_url(url)
     profile = load_profile(profile_path)
     initial_resume = select_best_resume(profile, job_context=None, explicit_label=resume_label)
-    llm, llm_telemetry = create_resilient_llm(settings)
+    if is_web_bridge:
+        llm, llm_telemetry = create_resilient_llm(settings, event_callback=_emit_sync)
+    else:
+        llm, llm_telemetry = create_resilient_llm(settings)
 
     tracker = ApplicationTracker(tracker_db_path) if tracker_db_path is not None else None
     if tracker is not None and not force:
         existing = tracker.find_existing_by_url(validated_url)
         if existing:
-            _print_duplicate_warning(existing)
             if not interactive or settings.headless:
+                _print_duplicate_warning(existing)
                 raise DuplicateApplicationError(
                     f"URL already tracked as application #{existing[0].id} "
                     f"({existing[0].status}). Pass --force to run anyway."
                 )
-            try:
-                ans = await asyncio.to_thread(
-                    input,
-                    "Already tracked above. Continue anyway? [y/N]: ",
-                )
-            except (EOFError, KeyboardInterrupt) as exc:
-                raise DuplicateApplicationError("Aborted by user (duplicate URL already tracked).") from exc
-            if ans.strip().lower() not in ("y", "yes"):
+            proceed = await active_bridge.confirm_duplicate(existing)
+            if not proceed:
+                if is_web_bridge:
+                    raise DuplicateApplicationError(
+                        f"URL already tracked as application #{existing[0].id} "
+                        f"({existing[0].status}). Enable 'Force duplicate' to run anyway."
+                    )
                 raise DuplicateApplicationError("Aborted by user (duplicate URL already tracked).")
 
     if isolate_qa_bank:
@@ -909,7 +928,11 @@ async def run_application_async(
         headless=settings.headless,
     )
 
-    state = AgentRunState(selected_resume=initial_resume, target_url=validated_url)
+    state = AgentRunState(
+        selected_resume=initial_resume,
+        target_url=validated_url,
+        bridge=active_bridge,
+    )
     tools = build_agent_tools(
         state,
         qa_store=qa_store,
@@ -917,6 +940,7 @@ async def run_application_async(
         explicit_resume_label=resume_label,
         browser=browser,
         session_store=session_store,
+        bridge=active_bridge,
         interactive=interactive,
         headless=settings.headless,
     )
@@ -944,7 +968,31 @@ async def run_application_async(
     result: Any = None
     browser_active = False
     run_report_status = ""
+    run_outcome_emitted = False
+    log_handler: BridgeLogHandler | None = None
+    attached_loggers: list[logging.Logger] = []
+    if isinstance(active_bridge, WebInteractionBridge):
+        log_handler = BridgeLogHandler(active_bridge, level=logging.INFO)
+        for logger_name in ("browser_use", "apply_pilot"):
+            lgr = logging.getLogger(logger_name)
+            lgr.addHandler(log_handler)
+            attached_loggers.append(lgr)
+
     try:
+        if is_web_bridge:
+            await active_bridge.emit(
+                "run_started",
+                {
+                    "url": validated_url,
+                    "provider": settings.llm_provider,
+                    "model": settings.llm_model,
+                    "resume_label": initial_resume.label,
+                    "max_steps": settings.max_steps,
+                    "browser_mode": settings.browser_mode,
+                    "run_dir": str(run_dir),
+                },
+            )
+
         if session_store is not None:
             saved_cookies = session_store.load_cookies()
             if saved_cookies:
@@ -954,9 +1002,9 @@ async def run_application_async(
                 state.restored_domains = collect_registrable_domains(saved_cookies)
                 dom_count = count_distinct_domains(saved_cookies)
                 extra = f" ({skipped} skipped)" if skipped > 0 else ""
-                console.print(
-                    f"[dim]Restored {restored} saved session cookies across {dom_count} domain(s){extra}.[/dim]"
-                )
+                restore_msg = f"Restored {restored} saved session cookies across {dom_count} domain(s){extra}."
+                console.print(f"[dim]{escape(restore_msg)}[/dim]")
+                _emit_sync("log", {"level": "info", "logger": "apply_pilot.session", "message": restore_msg})
 
         console.print(f"[cyan]Starting ApplyPilot run[/cyan] -> {escape(validated_url)}")
         console.print(
@@ -965,6 +1013,17 @@ async def run_application_async(
             f"QA Bank Entries: {len(qa_entries)} | Resume: {escape(initial_resume.label)} | "
             f"Max steps: {settings.max_steps} | Headless: {settings.headless} | "
             f"Run dir: {escape(str(run_dir))}[/dim]"
+        )
+        _emit_sync(
+            "log",
+            {
+                "level": "info",
+                "logger": "apply_pilot.runner",
+                "message": (
+                    f"Starting run -> {validated_url} | {settings.llm_provider}/{settings.llm_model} "
+                    f"| resume={initial_resume.label} | max_steps={settings.max_steps}"
+                ),
+            },
         )
         try:
             browser_active = True
@@ -975,6 +1034,8 @@ async def run_application_async(
             raise
 
         steps = getattr(result, "steps", None)
+        if is_web_bridge and isinstance(steps, int) and steps > 0:
+            await active_bridge.emit("step", {"step": steps, "message": f"Agent completed {steps} step(s)."})
         report = _extract_report(url=validated_url, result=result, max_steps=settings.max_steps)
 
         dom_audit = DOMCompletionAudit()
@@ -1022,6 +1083,14 @@ async def run_application_async(
             console.print(
                 f"[dim]Tracked in SQLite as application #{app_id} ({escape(str(tracker.db_path))})[/dim]"
             )
+            _emit_sync(
+                "log",
+                {
+                    "level": "info",
+                    "logger": "apply_pilot.runner",
+                    "message": f"Tracked as application #{app_id} ({report.status})",
+                },
+            )
             if report.job_context and report.job_context.company and report.job_context.role_title:
                 similar = tracker.find_similar_company_role(
                     report.job_context.company,
@@ -1030,47 +1099,169 @@ async def run_application_async(
                 )
                 if similar:
                     ids_str = ", ".join(f"#{rec.id} ({rec.status})" for rec in similar[:5])
+                    sim_msg = f"Note: Similar company + role already exists under a different URL: {ids_str}"
                     console.print(
                         "[yellow]Note: Similar company + role already exists under a different URL:[/yellow] "
                         f"{escape(ids_str)}"
                     )
+                    _emit_sync("log", {"level": "warning", "logger": "apply_pilot.runner", "message": sim_msg})
 
         if effective_learn and qa_store is not None and interactive and not settings.headless and steps != 0:
             detected_company = report.job_context.company if report.job_context else None
-            await _prompt_learn_interventions(
-                state.interventions,
-                qa_store,
-                company=detected_company,
-            )
-
-        if _should_pause_for_review(settings, wait_for_human, result):
-            console.print()
-            try:
-                await asyncio.to_thread(
-                    input,
-                    "Review the filled form in Chrome. Press Enter here to close the browser...",
+            if is_web_bridge:
+                learnable = extract_learnable_interventions(state.interventions)
+                if learnable:
+                    candidates_payload = [
+                        {
+                            "field_key": item.field_name or item.question,
+                            "field_name": item.field_name or "",
+                            "question": item.question,
+                            "answer": item.human_response,
+                        }
+                        for item in learnable
+                    ]
+                    decisions = await active_bridge.prompt_qa_learning(
+                        candidates_payload,
+                        detected_company=detected_company,
+                        qa_bank_path=str(qa_store.path),
+                    )
+                    for decision in decisions:
+                        scope = str(decision.get("scope", "skip")).strip().lower()
+                        if scope not in ("global", "company"):
+                            continue
+                        field_key = str(decision.get("field_key", "")).strip()
+                        question = str(decision.get("question", "")).strip()
+                        answer = str(decision.get("answer", "")).strip()
+                        company_val = str(decision.get("company", detected_company or "")).strip()
+                        if not field_key or not answer:
+                            continue
+                        if scope == "company" and not company_val:
+                            continue
+                        saved_entry = qa_store.upsert(
+                            field_key=field_key,
+                            question=question,
+                            answer=answer,
+                            scope=scope,  # type: ignore[arg-type]
+                            company=company_val if scope == "company" else None,
+                            source="human_intervention",
+                        )
+                        _emit_sync(
+                            "log",
+                            {
+                                "level": "info",
+                                "logger": "apply_pilot.qa",
+                                "message": f"Saved Q&A memory '{saved_entry.field_key}' ({saved_entry.scope})",
+                            },
+                        )
+            else:
+                await _prompt_learn_interventions(
+                    state.interventions,
+                    qa_store,
+                    company=detected_company,
                 )
-            except (EOFError, KeyboardInterrupt):
-                pass
 
-        if (
-            tracker is not None
-            and app_id is not None
-            and confirm_status
-            and interactive
-            and not settings.headless
-            and steps != 0
-        ):
-            final_status = await _prompt_status_confirmation(tracker, app_id, report.status)
+        if is_web_bridge:
+            should_wait_web = (
+                not settings.headless
+                and steps != 0
+                and (wait_for_human or (tracker is not None and app_id is not None and confirm_status))
+            )
+            if should_wait_web:
+                chosen_status = await active_bridge.wait_for_review_and_status(
+                    app_id,
+                    report,
+                    report.status,
+                )
+                review_notes = active_bridge.pop_review_notes()
+                if (
+                    chosen_status is not None
+                    and tracker is not None
+                    and app_id is not None
+                ):
+                    try:
+                        updated = tracker.update_status(
+                            app_id,
+                            chosen_status,  # type: ignore[arg-type]
+                            notes=review_notes,
+                        )
+                        final_status = updated.status
+                    except (ValueError, LookupError) as exc:
+                        _emit_sync(
+                            "log",
+                            {"level": "warning", "logger": "apply_pilot.runner", "message": str(exc)},
+                        )
+        else:
+            if _should_pause_for_review(settings, wait_for_human, result):
+                console.print()
+                try:
+                    await asyncio.to_thread(
+                        input,
+                        "Review the filled form in Chrome. Press Enter here to close the browser...",
+                    )
+                except (EOFError, KeyboardInterrupt):
+                    pass
 
-        return RunOutcome(
+            if (
+                tracker is not None
+                and app_id is not None
+                and confirm_status
+                and interactive
+                and not settings.headless
+                and steps != 0
+            ):
+                final_status = await _prompt_status_confirmation(tracker, app_id, report.status)
+
+        outcome = RunOutcome(
             report=report,
             report_path=report_path,
             meta=meta,
             application_id=app_id,
             final_status=final_status,
         )
+        if is_web_bridge:
+            run_outcome_emitted = True
+            await active_bridge.emit(
+                "run_finished",
+                {
+                    "application_id": app_id,
+                    "status": final_status,
+                    "report_status": report.status,
+                    "url": report.url,
+                    "stop_reason": report.stop_reason,
+                    "meta": meta.model_dump(mode="json"),
+                    "has_screenshot": bool(report.screenshot_path),
+                },
+            )
+        return outcome
+    except BaseException as exc:
+        if is_web_bridge and not run_outcome_emitted:
+            run_outcome_emitted = True
+            is_cancel = isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt))
+            err_msg = "Run aborted by user." if is_cancel else str(exc)
+            active_bridge.emit_threadsafe(
+                "error" if not is_cancel else "log",
+                {"level": "error" if not is_cancel else "warning", "message": err_msg},
+            )
+            active_bridge.emit_threadsafe(
+                "run_finished",
+                {
+                    "application_id": None,
+                    "status": "aborted" if is_cancel else "failed",
+                    "report_status": "failed",
+                    "url": validated_url,
+                    "stop_reason": "aborted" if is_cancel else err_msg[:300],
+                },
+            )
+        raise
     finally:
+        if log_handler is not None:
+            for lgr in attached_loggers:
+                try:
+                    lgr.removeHandler(log_handler)
+                except Exception:
+                    pass
+            log_handler.close()
+
         purge_set: set[str] | None = None
         if run_report_status == "blocked_auth_or_captcha" and session_store is not None:
             dom = extract_registrable_domain(validated_url)
@@ -1104,6 +1295,7 @@ def run_application(
     force: bool = False,
     confirm_status: bool = True,
     resume_label: str | None = None,
+    bridge: InteractionBridge | None = None,
 ) -> RunOutcome:
     """Synchronous entry point for running an application fill job."""
     return asyncio.run(
@@ -1125,6 +1317,7 @@ def run_application(
             force=force,
             confirm_status=confirm_status,
             resume_label=resume_label,
+            bridge=bridge,
         )
     )
 

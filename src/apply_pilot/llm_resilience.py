@@ -478,6 +478,7 @@ class ResilientModel(WrapperModel):
         fallback_provider_name: str = "",
         candidates: list[CandidateEntry] | None = None,
         extra_model_settings: ModelSettings | None = None,
+        event_callback: Callable[[str, dict[str, Any]], Any] | None = None,
         sleep_fn: Callable[[float], Any] = asyncio.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -490,6 +491,7 @@ class ResilientModel(WrapperModel):
         self.fallback_factory = fallback_factory
         self.fallback_provider_name = fallback_provider_name
         self.extra_model_settings = extra_model_settings
+        self._event_callback = event_callback
         self._sleep_fn = sleep_fn
         self._clock_fn = clock_fn
         self._pace_lock = asyncio.Lock()
@@ -583,6 +585,14 @@ class ResilientModel(WrapperModel):
                 return idx
         return fallback_limited if not avoid_payload_limited else None
 
+    def _emit_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self._event_callback is None:
+            return
+        try:
+            self._event_callback(event_type, payload)
+        except Exception:
+            pass
+
     def _switch_to(self, next_idx: int, reason_message: str) -> None:
         cand = self._candidates[next_idx]
         model_obj = cand.get_model()
@@ -634,9 +644,19 @@ class ResilientModel(WrapperModel):
     def _handle_vision_400(self) -> None:
         self._vision_disabled_models.add(self._current_key())
         self.telemetry.vision_fallback_triggered = True
-        console.print(
-            f"[yellow]Active model '{escape(self.telemetry.active_model)}' rejected "
-            "screenshot/image input (HTTP 400). Retrying as text-only for this model...[/yellow]"
+        msg = (
+            f"Active model '{self.telemetry.active_model}' rejected screenshot/image input "
+            "(HTTP 400). Retrying as text-only for this model..."
+        )
+        console.print(f"[yellow]{escape(msg)}[/yellow]")
+        self._emit_event(
+            "rate_limit",
+            {
+                "kind": "vision_fallback",
+                "provider": self.telemetry.active_provider,
+                "model": self.telemetry.active_model,
+                "message": msg,
+            },
         )
 
     async def _handle_attempt_error(
@@ -668,11 +688,24 @@ class ResilientModel(WrapperModel):
                 next_idx = self._find_healthy_candidate(self._current_idx, now)
             if next_idx is not None:
                 target = self._candidates[next_idx]
+                plain_msg = (
+                    f"{cand.provider}/{cand.model_name} hit HTTP 413 payload limit; "
+                    f"rotating immediately to {target.provider or 'fallback'}/{target.model_name or 'fallback'}..."
+                )
                 self._switch_to(
                     next_idx,
-                    f"[bold yellow]{escape(cand.provider)}/{escape(cand.model_name)} "
-                    f"hit HTTP 413 payload limit; rotating immediately to "
-                    f"{escape(target.provider or 'fallback')}/{escape(target.model_name or 'fallback')}...[/bold yellow]",
+                    f"[bold yellow]{escape(plain_msg)}[/bold yellow]",
+                )
+                self._emit_event(
+                    "rate_limit",
+                    {
+                        "kind": "payload_413_rotation",
+                        "from_provider": cand.provider,
+                        "from_model": cand.model_name,
+                        "to_provider": self.telemetry.active_provider,
+                        "to_model": self.telemetry.active_model,
+                        "message": plain_msg,
+                    },
                 )
                 return True, 0, pool_waits
             return False, attempt, pool_waits
@@ -692,11 +725,25 @@ class ResilientModel(WrapperModel):
                 wait_sec > self.fast_failover_wait_sec or attempt >= self.max_retries
             ):
                 target = self._candidates[next_idx]
+                plain_msg = (
+                    f"{cand.provider}/{cand.model_name} rate-limited (wait {wait_sec:.1f}s); "
+                    f"rotating to {target.provider or 'fallback'}/{target.model_name or 'fallback'}..."
+                )
                 self._switch_to(
                     next_idx,
-                    f"[bold yellow]{escape(cand.provider)}/{escape(cand.model_name)} "
-                    f"rate-limited (wait {wait_sec:.1f}s); rotating to "
-                    f"{escape(target.provider or 'fallback')}/{escape(target.model_name or 'fallback')}...[/bold yellow]",
+                    f"[bold yellow]{escape(plain_msg)}[/bold yellow]",
+                )
+                self._emit_event(
+                    "rate_limit",
+                    {
+                        "kind": "rate_limit_rotation",
+                        "wait_sec": round(wait_sec, 1),
+                        "from_provider": cand.provider,
+                        "from_model": cand.model_name,
+                        "to_provider": self.telemetry.active_provider,
+                        "to_model": self.telemetry.active_model,
+                        "message": plain_msg,
+                    },
                 )
                 return True, 0, pool_waits
 
@@ -718,9 +765,20 @@ class ResilientModel(WrapperModel):
                     pool_waits += 1
                     self.telemetry.rate_limit_wait_seconds += shortest_wait
                     target = self._candidates[earliest_idx]
-                    console.print(
-                        f"[yellow]All pool models cooling down; waiting {shortest_wait:.1f}s "
-                        f"for earliest candidate {escape(target.provider or 'model')}/{escape(target.model_name or 'model')}...[/yellow]"
+                    plain_msg = (
+                        f"All pool models cooling down; waiting {shortest_wait:.1f}s "
+                        f"for earliest candidate {target.provider or 'model'}/{target.model_name or 'model'}..."
+                    )
+                    console.print(f"[yellow]{escape(plain_msg)}[/yellow]")
+                    self._emit_event(
+                        "rate_limit",
+                        {
+                            "kind": "pool_cooldown_wait",
+                            "wait_sec": round(shortest_wait, 1),
+                            "to_provider": target.provider,
+                            "to_model": target.model_name,
+                            "message": plain_msg,
+                        },
                     )
                     if shortest_wait > 0:
                         await self._sleep_fn(shortest_wait)
@@ -735,9 +793,22 @@ class ResilientModel(WrapperModel):
                 attempt += 1
                 self.telemetry.retry_count += 1
                 self.telemetry.rate_limit_wait_seconds += wait_sec
-                console.print(
-                    f"[yellow]Rate-limited on {escape(cand.provider)}/{escape(cand.model_name)} "
-                    f"(attempt {attempt}/{self.max_retries}). Waiting {wait_sec:.1f}s before retry...[/yellow]"
+                plain_msg = (
+                    f"Rate-limited on {cand.provider}/{cand.model_name} "
+                    f"(attempt {attempt}/{self.max_retries}). Waiting {wait_sec:.1f}s before retry..."
+                )
+                console.print(f"[yellow]{escape(plain_msg)}[/yellow]")
+                self._emit_event(
+                    "rate_limit",
+                    {
+                        "kind": "retry",
+                        "attempt": attempt,
+                        "max_retries": self.max_retries,
+                        "wait_sec": round(wait_sec, 1),
+                        "provider": cand.provider,
+                        "model": cand.model_name,
+                        "message": plain_msg,
+                    },
                 )
                 await self._sleep_fn(wait_sec)
                 return True, attempt, pool_waits
@@ -756,9 +827,22 @@ class ResilientModel(WrapperModel):
                 attempt += 1
                 self.telemetry.retry_count += 1
                 self.telemetry.rate_limit_wait_seconds += wait_sec
-                console.print(
-                    f"[yellow]Transient LLM error on {escape(cand.provider)}/{escape(cand.model_name)} "
-                    f"(attempt {attempt}/{self.max_retries}). Waiting {wait_sec:.1f}s before retry...[/yellow]"
+                plain_msg = (
+                    f"Transient LLM error on {cand.provider}/{cand.model_name} "
+                    f"(attempt {attempt}/{self.max_retries}). Waiting {wait_sec:.1f}s before retry..."
+                )
+                console.print(f"[yellow]{escape(plain_msg)}[/yellow]")
+                self._emit_event(
+                    "rate_limit",
+                    {
+                        "kind": "transient_retry",
+                        "attempt": attempt,
+                        "max_retries": self.max_retries,
+                        "wait_sec": round(wait_sec, 1),
+                        "provider": cand.provider,
+                        "model": cand.model_name,
+                        "message": plain_msg,
+                    },
                 )
                 await self._sleep_fn(wait_sec)
                 return True, attempt, pool_waits
@@ -766,11 +850,24 @@ class ResilientModel(WrapperModel):
             next_idx = self._find_healthy_candidate(self._current_idx, now)
             if next_idx is not None:
                 target = self._candidates[next_idx]
+                plain_msg = (
+                    f"{cand.provider}/{cand.model_name} exhausted retries; "
+                    f"rotating to {target.provider or 'fallback'}/{target.model_name or 'fallback'}..."
+                )
                 self._switch_to(
                     next_idx,
-                    f"[bold yellow]{escape(cand.provider)}/{escape(cand.model_name)} "
-                    f"exhausted retries; rotating to "
-                    f"{escape(target.provider or 'fallback')}/{escape(target.model_name or 'fallback')}...[/bold yellow]",
+                    f"[bold yellow]{escape(plain_msg)}[/bold yellow]",
+                )
+                self._emit_event(
+                    "rate_limit",
+                    {
+                        "kind": "exhausted_rotation",
+                        "from_provider": cand.provider,
+                        "from_model": cand.model_name,
+                        "to_provider": self.telemetry.active_provider,
+                        "to_model": self.telemetry.active_model,
+                        "message": plain_msg,
+                    },
                 )
                 return True, 0, pool_waits
             return False, attempt, pool_waits
@@ -781,11 +878,24 @@ class ResilientModel(WrapperModel):
             next_idx = self._find_healthy_candidate(self._current_idx, now)
             if next_idx is not None:
                 target = self._candidates[next_idx]
+                plain_msg = (
+                    f"{cand.provider}/{cand.model_name} unavailable; "
+                    f"rotating to {target.provider or 'fallback'}/{target.model_name or 'fallback'}..."
+                )
                 self._switch_to(
                     next_idx,
-                    f"[bold yellow]{escape(cand.provider)}/{escape(cand.model_name)} "
-                    f"unavailable; rotating to "
-                    f"{escape(target.provider or 'fallback')}/{escape(target.model_name or 'fallback')}...[/bold yellow]",
+                    f"[bold yellow]{escape(plain_msg)}[/bold yellow]",
+                )
+                self._emit_event(
+                    "rate_limit",
+                    {
+                        "kind": "unavailable_rotation",
+                        "from_provider": cand.provider,
+                        "from_model": cand.model_name,
+                        "to_provider": self.telemetry.active_provider,
+                        "to_model": self.telemetry.active_model,
+                        "message": plain_msg,
+                    },
                 )
                 return True, 0, pool_waits
 

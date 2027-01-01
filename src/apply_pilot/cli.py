@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import shutil
 import sqlite3
 import threading
+import webbrowser
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1503,6 +1505,87 @@ def apply(
     except (ValueError, RuntimeError) as exc:
         console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
+
+
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().lower()
+    if cleaned in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+@app.command()
+def ui(
+    host: Annotated[
+        str,
+        typer.Option("--host", help="Bind host (strictly loopback unless --allow-remote is passed)."),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option("--port", min=1, max=65535, help="Local HTTP port for the Web UI."),
+    ] = 8765,
+    no_open: Annotated[
+        bool,
+        typer.Option("--no-open", help="Do not automatically open the Web UI in your browser."),
+    ] = False,
+    allow_remote: Annotated[
+        bool,
+        typer.Option("--allow-remote", help="Allow binding to non-loopback addresses (unsafe on untrusted networks)."),
+    ] = False,
+    profile: Annotated[
+        Path | None,
+        typer.Option("--profile", help="Candidate profile JSON path (defaults to PROFILE_PATH)."),
+    ] = None,
+    qa_bank: Annotated[
+        Path | None,
+        typer.Option("--qa-bank", help="Q&A memory bank JSON path (defaults to QA_BANK_PATH)."),
+    ] = None,
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="Tracker SQLite path (defaults to TRACKER_DB_PATH)."),
+    ] = None,
+) -> None:
+    """Launch the local ApplyPilot Web UI dashboard (FastAPI + Uvicorn + SSE)."""
+    if not _is_loopback_host(host):
+        if not allow_remote:
+            console.print(
+                f"[bold red]Refusing to bind Web UI to non-loopback host '{escape(host)}'.[/bold red]\n"
+                "ApplyPilot's Web UI exposes your local profile, tracker, and browser controls with no auth.\n"
+                "Use `--host 127.0.0.1` (default), or pass `--allow-remote` only on a trusted private network."
+            )
+            raise typer.Exit(code=1)
+        console.print(
+            Panel(
+                f"[bold yellow]SECURITY WARNING:[/bold yellow] Binding ApplyPilot Web UI to "
+                f"non-loopback host [bold]{escape(host)}:{port}[/bold] without authentication.",
+                title="Remote Bind Enabled",
+                border_style="bold yellow",
+            )
+        )
+
+    import uvicorn
+
+    from apply_pilot.web.server import create_app
+
+    web_app = create_app(
+        profile_path=profile,
+        qa_bank_path=qa_bank,
+        tracker_db_path=db,
+    )
+    open_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    url = f"http://{open_host}:{port}/"
+    console.print(f"[green]ApplyPilot Web UI listening at[/green] {escape(url)}")
+    console.print("[dim]Press Ctrl+C to stop the local server.[/dim]")
+
+    if not no_open:
+        timer = threading.Timer(0.6, lambda: webbrowser.open(url))
+        timer.daemon = True
+        timer.start()
+
+    uvicorn.run(web_app, host=host, port=port, log_level="warning")
 
 
 if __name__ == "__main__":

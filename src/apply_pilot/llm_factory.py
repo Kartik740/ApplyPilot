@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from typing import Any
 
 # Ensure browser-use telemetry is disabled before importing browser_use.
@@ -59,7 +60,11 @@ def create_raw_llm(
     )
 
 
-def create_resilient_llm(settings: Settings) -> tuple[ResilientModel, ResilientLLMTelemetry]:
+def create_resilient_llm(
+    settings: Settings,
+    *,
+    event_callback: Callable[[str, dict[str, Any]], Any] | None = None,
+) -> tuple[ResilientModel, ResilientLLMTelemetry]:
     """Build a cooldown-aware ResilientModel pool from primary + fallback chain/pair."""
     primary_provider = settings.llm_provider
     primary_model_name = settings.llm_model
@@ -131,6 +136,7 @@ def create_resilient_llm(settings: Settings) -> tuple[ResilientModel, ResilientL
         fast_failover_wait_sec=settings.llm_fast_failover_wait_sec,
         candidates=candidates,
         extra_model_settings=extra_settings,
+        event_callback=event_callback,
     )
     return wrapped, telemetry
 

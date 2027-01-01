@@ -1,0 +1,535 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ApplyPilot</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("applypilot.theme");
+        var theme = saved === "light" || saved === "dark" ? saved : "dark";
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (e) {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Geist:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/tokens.css">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- Collapsible Quiet Chrome Sidebar -->
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-brand">
+        <div class="brand-mark">
+          <div class="brand-glyph" aria-hidden="true">
+            <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2.5 13L8 2.5L13.5 13"/>
+              <path d="M5 9.5H11"/>
+            </svg>
+          </div>
+          <span class="brand-title">ApplyPilot</span>
+          <span class="brand-version">v0.1</span>
+        </div>
+        <button id="sidebar-toggle" class="icon-btn" type="button" title="Toggle sidebar" aria-label="Toggle sidebar">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.5"/>
+            <path d="M6 2.5V13.5"/>
+          </svg>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button class="nav-item active" data-view="live" type="button">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 8h2.5L6.5 3.5L9.5 12.5L11.5 8H14"/>
+          </svg>
+          <span class="nav-label">Live Run</span>
+          <span id="nav-live-dot" class="nav-live-dot hidden" aria-hidden="true"></span>
+        </button>
+
+        <button class="nav-item" data-view="applications" type="button">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.5"/>
+            <path d="M2 6h12M6 6v7.5"/>
+          </svg>
+          <span class="nav-label">Applications</span>
+          <span id="nav-count-apps" class="nav-count">0</span>
+        </button>
+
+        <button class="nav-item" data-view="queue" type="button">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 4h10M3 8h10M3 12h6"/>
+          </svg>
+          <span class="nav-label">Queue</span>
+          <span id="nav-count-queue" class="nav-count">0</span>
+        </button>
+
+        <button class="nav-item" data-view="qa" type="button">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 3.5h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H7l-3.5 2v-2H3a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z"/>
+          </svg>
+          <span class="nav-label">Q&amp;A Memory</span>
+          <span id="nav-count-qa" class="nav-count">0</span>
+        </button>
+
+        <button class="nav-item" data-view="system" type="button">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="8" cy="5.5" r="2.25"/>
+            <path d="M3 13c.7-2.2 2.5-3.5 5-3.5s4.3 1.3 5 3.5"/>
+          </svg>
+          <span class="nav-label">Profile &amp; System</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="palette-trigger" class="sidebar-footer-btn" type="button" title="Command palette (Ctrl+K)">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="7" cy="7" r="4.5"/>
+            <path d="M10.5 10.5L13.5 13.5"/>
+          </svg>
+          <span class="sidebar-footer-label">Search &amp; Commands</span>
+          <kbd class="kbd kbd-hint">Ctrl K</kbd>
+        </button>
+
+        <button id="theme-toggle" class="sidebar-footer-btn" type="button" title="Toggle Dark/Light theme">
+          <svg id="theme-icon-moon" class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12.5 9.8A5 5 0 0 1 6.2 3.5a5 5 0 1 0 6.3 6.3z"/>
+          </svg>
+          <svg id="theme-icon-sun" class="icon hidden" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="8" cy="8" r="3"/>
+            <path d="M8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M3.8 3.8l1.1 1.1M11.1 11.1l1.1 1.1M12.2 3.8l-1.1 1.1M4.9 11.1l-1.1 1.1"/>
+          </svg>
+          <span id="theme-label" class="sidebar-footer-label">Light mode</span>
+        </button>
+
+        <div id="sidebar-model-line" class="sidebar-model-line" title="Active LLM provider / model">loading...</div>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <div class="main-column">
+      <header class="top-header">
+        <div class="header-left">
+          <h1 id="view-title" class="view-title">Live Run</h1>
+          <span id="header-breadcrumb" class="header-breadcrumb">Execution console</span>
+        </div>
+        <div class="header-right">
+          <button id="global-run-pill" class="run-pill" type="button" title="Open Live Run">
+            <span class="dot"></span>
+            <span id="global-run-pill-text">Idle</span>
+          </button>
+          <button id="new-app-btn" class="btn btn-sm" type="button" title="Focus URL launch bar (N)">
+            <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <path d="M8 3.5v9M3.5 8h9"/>
+            </svg>
+            <span>New</span>
+            <kbd class="kbd">N</kbd>
+          </button>
+        </div>
+      </header>
+
+      <main class="view-container">
+        <!-- View 1: Live Run Console -->
+        <section id="view-live" class="view-panel active">
+          <form id="launch-form" class="launch-strip" autocomplete="off">
+            <input id="launch-url" class="input launch-url" type="url" placeholder="https://boards.greenhouse.io/company/jobs/12345" required>
+            <select id="launch-resume" class="select launch-resume" aria-label="Resume variant">
+              <option value="">Auto-route resume</option>
+            </select>
+            <button id="advanced-toggle" class="btn btn-ghost btn-sm" type="button" aria-expanded="false">
+              <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2.5 5h11M2.5 11h11"/>
+                <circle cx="5.5" cy="5" r="1.5" fill="var(--bg-surface)"/>
+                <circle cx="10.5" cy="11" r="1.5" fill="var(--bg-surface)"/>
+              </svg>
+              <span>Options</span>
+            </button>
+            <button id="launch-submit-btn" class="btn btn-primary" type="submit">Start Run</button>
+            <button id="launch-abort-btn" class="btn btn-danger-outline hidden" type="button">Abort</button>
+
+            <div id="advanced-popover" class="advanced-popover hidden">
+              <div class="eyebrow">Run Overrides</div>
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label for="adv-provider">Provider</label>
+                  <select id="adv-provider" class="select">
+                    <option value="">Default (.env)</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="adv-max-steps">Max Steps</label>
+                  <input id="adv-max-steps" class="input tabular" type="number" min="1" max="200" placeholder="Default">
+                </div>
+              </div>
+              <div class="field-group">
+                <label for="adv-model">Model Override</label>
+                <input id="adv-model" class="input mono" type="text" placeholder="Use active .env model">
+              </div>
+              <label class="checkbox-row">
+                <input id="adv-force" type="checkbox">
+                <span>Force run even if URL is already tracked</span>
+              </label>
+            </div>
+          </form>
+
+          <!-- Docked Action-Needed Banner -->
+          <div id="action-banner" class="action-banner hidden" role="alert">
+            <div class="action-banner-head">
+              <span class="eyebrow" style="color: var(--status-warn);">Action Needed</span>
+              <span id="action-category" class="action-cat-badge">missing_required_field</span>
+              <span id="action-field" class="pill pill-mono hidden"></span>
+            </div>
+            <p id="action-question" class="action-question"></p>
+            <div class="action-controls">
+              <input id="action-input" class="input" type="text" placeholder="Type exact answer and press Enter">
+              <button id="action-send-btn" class="btn btn-primary btn-sm" type="button">Submit Answer</button>
+              <button id="action-done-btn" class="btn btn-sm" type="button">Done in Chrome</button>
+              <button id="action-skip-btn" class="btn btn-warn-outline btn-sm" type="button">Skip Field</button>
+              <button id="action-abort-btn" class="btn btn-danger-outline btn-sm" type="button">Abort</button>
+            </div>
+          </div>
+
+          <!-- 2-Column Operational Workspace -->
+          <div class="live-split">
+            <!-- Left: Structured Log Stream -->
+            <div class="surface-panel">
+              <div class="panel-header">
+                <span class="eyebrow">Stream</span>
+                <div class="panel-tools">
+                  <input id="log-filter" class="input log-filter" type="text" placeholder="Filter logs...">
+                  <button id="autoscroll-btn" class="btn btn-ghost btn-sm" type="button" data-enabled="true">Auto-scroll: On</button>
+                  <button id="copy-logs-btn" class="btn btn-ghost btn-sm" type="button">Copy</button>
+                  <button id="clear-logs-btn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+                </div>
+              </div>
+              <div id="log-stream" class="log-stream">
+                <div id="idle-empty" class="idle-empty">
+                  <p class="idle-empty-title">Ready to fill an application</p>
+                  <div id="idle-model-summary" class="idle-empty-meta">Loading configuration...</div>
+                  <div class="idle-actions">
+                    <button id="idle-paste-btn" class="btn btn-primary btn-sm" type="button">Paste Job URL</button>
+                    <button id="idle-run-queue-btn" class="btn btn-sm hidden" type="button">Run Next Queued Job</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right: Context & Post-Run Sign-Off Inspector -->
+            <div class="surface-panel">
+              <div class="panel-header">
+                <span id="inspector-title" class="eyebrow">Run Context</span>
+                <span id="inspector-elapsed" class="mono tabular tertiary" style="font-size: 11px;"></span>
+              </div>
+              <div id="inspector-body" class="inspector-body">
+                <div class="kv-list">
+                  <div class="kv-row"><span class="kv-key">State</span><span id="ins-state" class="kv-val">idle</span></div>
+                  <div class="kv-row"><span class="kv-key">Target URL</span><span id="ins-url" class="kv-val mono">-</span></div>
+                  <div class="kv-row"><span class="kv-key">Provider / Model</span><span id="ins-model" class="kv-val mono">-</span></div>
+                  <div class="kv-row"><span class="kv-key">Resume</span><span id="ins-resume" class="kv-val mono">-</span></div>
+                  <div class="kv-row"><span class="kv-key">Steps</span><span id="ins-steps" class="kv-val mono">0</span></div>
+                  <div class="kv-row"><span class="kv-key">Retries / Rotations</span><span id="ins-retries" class="kv-val mono">0 / 0</span></div>
+                  <div class="kv-row"><span class="kv-key">Vision Mode</span><span id="ins-vision" class="kv-val">multimodal</span></div>
+                </div>
+              </div>
+              <div id="review-panel-body" class="inspector-body hidden"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 2: Applications -->
+        <section id="view-applications" class="view-panel">
+          <div class="metric-strip">
+            <div class="metric-cell">
+              <div class="eyebrow">Total Applications</div>
+              <div id="kpi-total" class="metric-value">0</div>
+              <div id="kpi-total-sub" class="metric-sub">0 steps total</div>
+            </div>
+            <div class="metric-cell">
+              <div class="eyebrow">Submitted</div>
+              <div id="kpi-submitted" class="metric-value">0</div>
+              <div id="kpi-submitted-sub" class="metric-sub">0 interviews</div>
+            </div>
+            <div class="metric-cell">
+              <div class="eyebrow">Needs Review / Incomplete</div>
+              <div id="kpi-review" class="metric-value">0</div>
+              <div id="kpi-review-sub" class="metric-sub">0 failed</div>
+            </div>
+            <div class="metric-cell">
+              <div class="eyebrow">Tokens &amp; Known Cost</div>
+              <div id="kpi-cost" class="metric-value">$0.0000</div>
+              <div id="kpi-cost-sub" class="metric-sub">0 in / 0 out</div>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <input id="apps-search" class="input search-input" type="text" placeholder="Search company, role, URL...">
+              <div id="apps-status-filter" class="segmented" role="group" aria-label="Filter by status">
+                <button class="seg-btn active" data-status="" type="button">All</button>
+                <button class="seg-btn" data-status="submitted" type="button">Submitted</button>
+                <button class="seg-btn" data-status="ready_for_review" type="button">Ready</button>
+                <button class="seg-btn" data-status="incomplete" type="button">Incomplete</button>
+                <button class="seg-btn" data-status="failed" type="button">Failed</button>
+                <button class="seg-btn" data-status="interview" type="button">Interview</button>
+              </div>
+            </div>
+            <a id="export-csv-btn" class="btn btn-sm" href="/api/applications/export.csv" download="applypilot_applications.csv">
+              <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 2.5v8M5 7.5l3 3 3-3M2.5 13h11"/>
+              </svg>
+              <span>Export CSV</span>
+            </a>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th style="width: 58px;">ID</th>
+                  <th style="width: 128px;">Status</th>
+                  <th style="width: 18%;">Company</th>
+                  <th>Role</th>
+                  <th style="width: 112px;">Resume</th>
+                  <th style="width: 18%;">Model</th>
+                  <th class="num" style="width: 92px;">Cost</th>
+                  <th class="num" style="width: 102px;">Updated</th>
+                </tr>
+              </thead>
+              <tbody id="apps-tbody">
+                <tr><td colspan="8" class="table-empty">Loading applications...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- View 3: Batch Queue -->
+        <section id="view-queue" class="view-panel">
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <button id="queue-toggle-add" class="btn btn-primary btn-sm" type="button">Add URLs</button>
+              <span id="queue-summary" class="muted mono tabular" style="font-size: 12px;">0 pending</span>
+            </div>
+            <button id="queue-clear-done-btn" class="btn btn-sm" type="button">Clear Finished</button>
+          </div>
+
+          <div id="queue-add-panel" class="inline-panel hidden">
+            <div class="field-group">
+              <label for="queue-urls-input">Job URLs (one per line)</label>
+              <textarea id="queue-urls-input" class="textarea mono" placeholder="https://boards.greenhouse.io/company/jobs/123&#10;https://jobs.lever.co/company/abc"></textarea>
+            </div>
+            <div class="toolbar" style="margin: 10px 0 0;">
+              <div class="toolbar-left">
+                <input id="queue-note-input" class="input" style="width: 260px;" type="text" placeholder="Optional note (e.g. referral / deadline)">
+                <label class="checkbox-row">
+                  <input id="queue-force-input" type="checkbox">
+                  <span>Force duplicate URLs</span>
+                </label>
+              </div>
+              <button id="queue-add-submit" class="btn btn-primary btn-sm" type="button">Enqueue</button>
+            </div>
+            <div id="queue-add-feedback" class="feedback-line hidden"></div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th style="width: 58px;">ID</th>
+                  <th style="width: 112px;">Status</th>
+                  <th>Canonical URL</th>
+                  <th style="width: 18%;">Note</th>
+                  <th class="num" style="width: 102px;">Added</th>
+                  <th style="width: 158px; text-align: right;">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="queue-tbody">
+                <tr><td colspan="6" class="table-empty">No queued URLs.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- View 4: Q&A Memory Bank -->
+        <section id="view-qa" class="view-panel">
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <input id="qa-search" class="input search-input" type="text" placeholder="Search field key, question, answer...">
+              <div id="qa-scope-filter" class="segmented" role="group" aria-label="Filter by scope">
+                <button class="seg-btn active" data-scope="all" type="button">All</button>
+                <button class="seg-btn" data-scope="global" type="button">Global</button>
+                <button class="seg-btn" data-scope="company" type="button">Company</button>
+              </div>
+            </div>
+            <button id="qa-toggle-add" class="btn btn-primary btn-sm" type="button">Add Entry</button>
+          </div>
+
+          <div id="qa-form-panel" class="inline-panel hidden">
+            <div class="eyebrow" id="qa-form-title" style="margin-bottom: 10px;">Add Q&amp;A Memory Entry</div>
+            <div class="form-grid-2">
+              <div class="field-group">
+                <label for="qa-field-key">Field Key</label>
+                <input id="qa-field-key" class="input mono" type="text" placeholder="earliest_joining_date">
+              </div>
+              <div class="field-group">
+                <label for="qa-scope">Scope</label>
+                <select id="qa-scope" class="select">
+                  <option value="global">global</option>
+                  <option value="company">company</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-grid-2" style="margin-top: 10px;">
+              <div class="field-group">
+                <label for="qa-question">Question Pattern</label>
+                <input id="qa-question" class="input" type="text" placeholder="What is your earliest start date?">
+              </div>
+              <div class="field-group">
+                <label for="qa-company">Company (required for company scope)</label>
+                <input id="qa-company" class="input" type="text" placeholder="acme">
+              </div>
+            </div>
+            <div class="field-group" style="margin-top: 10px;">
+              <label for="qa-answer">Answer</label>
+              <textarea id="qa-answer" class="textarea" placeholder="Exact reusable answer"></textarea>
+            </div>
+            <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px;">
+              <button id="qa-cancel-btn" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+              <button id="qa-save-btn" class="btn btn-primary btn-sm" type="button">Save Entry</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th style="width: 170px;">Field Key</th>
+                  <th style="width: 120px;">Scope</th>
+                  <th style="width: 24%;">Question</th>
+                  <th>Answer</th>
+                  <th class="num" style="width: 98px;">Updated</th>
+                  <th style="width: 112px; text-align: right;">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="qa-tbody">
+                <tr><td colspan="6" class="table-empty">No Q&amp;A entries saved yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- View 5: Profile & System -->
+        <section id="view-system" class="view-panel">
+          <div class="spec-grid">
+            <div class="surface-panel">
+              <div class="spec-section-header">
+                <span class="eyebrow">LLM Routing &amp; Keys</span>
+                <span id="sys-telemetry-badge" class="pill mono">telemetry: off</span>
+              </div>
+              <div id="sys-llm-body" class="spec-content">
+                <div class="muted" style="padding: 10px 0;">Loading...</div>
+              </div>
+            </div>
+
+            <div class="surface-panel">
+              <div class="spec-section-header">
+                <span class="eyebrow">Saved Login Sessions</span>
+                <button id="clear-all-sessions-btn" class="btn btn-danger-outline btn-sm" type="button">Clear All</button>
+              </div>
+              <div id="sys-sessions-body" class="spec-content">
+                <div class="muted" style="padding: 10px 0;">Loading...</div>
+              </div>
+            </div>
+
+            <div class="surface-panel spec-span-2">
+              <div class="spec-section-header">
+                <span class="eyebrow">Resume Variants</span>
+              </div>
+              <div id="sys-resumes-body" class="spec-content" style="padding-top: 0;">
+                <div class="muted" style="padding: 12px 0;">Loading...</div>
+              </div>
+            </div>
+
+            <div class="surface-panel spec-span-2">
+              <div class="spec-section-header">
+                <span class="eyebrow">Candidate Profile Inspector (Read-Only)</span>
+                <span id="sys-profile-path" class="mono tertiary" style="font-size: 11px;"></span>
+              </div>
+              <div id="sys-profile-body"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Slide-Over Application Record Drawer -->
+  <div id="drawer-scrim" class="drawer-scrim"></div>
+  <aside id="app-drawer" class="drawer" aria-label="Application detail drawer" aria-hidden="true">
+    <div class="drawer-header">
+      <div class="drawer-title-row">
+        <div style="min-width: 0;">
+          <h2 id="drawer-title" class="drawer-title">-</h2>
+          <a id="drawer-url" class="drawer-subtitle mono" href="#" target="_blank" rel="noopener noreferrer">-</a>
+        </div>
+        <button id="drawer-close-btn" class="icon-btn" type="button" title="Close (Esc)" aria-label="Close drawer">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+      <div class="drawer-edit-row">
+        <select id="drawer-status-select" class="select" aria-label="Application status">
+          <option value="ready_for_review">ready_for_review</option>
+          <option value="incomplete">incomplete</option>
+          <option value="submitted">submitted</option>
+          <option value="interview">interview</option>
+          <option value="rejected">rejected</option>
+          <option value="withdrawn">withdrawn</option>
+          <option value="skipped">skipped</option>
+          <option value="blocked_auth_or_captcha">blocked_auth_or_captcha</option>
+          <option value="failed">failed</option>
+        </select>
+        <input id="drawer-notes-input" class="input" type="text" placeholder="Notes...">
+        <button id="drawer-save-btn" class="btn btn-primary btn-sm" type="button">Save</button>
+      </div>
+    </div>
+    <div class="drawer-tabs" role="tablist">
+      <button class="drawer-tab active" data-dtab="overview" type="button" role="tab">Overview</button>
+      <button class="drawer-tab" data-dtab="tailored" type="button" role="tab">Tailored &amp; Fields</button>
+      <button class="drawer-tab" data-dtab="screenshot" type="button" role="tab">Screenshot</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- Ctrl+K Command Palette -->
+  <div id="palette-scrim" class="modal-scrim hidden" role="dialog" aria-modal="true" aria-label="Command palette">
+    <div class="palette">
+      <div class="palette-input-wrap">
+        <svg class="icon muted" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+          <circle cx="7" cy="7" r="4.5"/>
+          <path d="M10.5 10.5L13.5 13.5"/>
+        </svg>
+        <input id="palette-input" class="palette-input" type="text" placeholder="Jump to view, action, or recent application..." autocomplete="off">
+        <kbd class="kbd">Esc</kbd>
+      </div>
+      <div id="palette-list" class="palette-list"></div>
+    </div>
+  </div>
+
+  <!-- Screenshot Lightbox -->
+  <div id="lightbox-scrim" class="lightbox-scrim hidden" role="dialog" aria-modal="true" aria-label="Screenshot preview">
+    <img id="lightbox-img" class="lightbox-img" src="" alt="Final review screenshot">
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

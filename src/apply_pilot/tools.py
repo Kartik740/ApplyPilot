@@ -23,6 +23,7 @@ from apply_pilot.dom_scripts import (
     is_terminal_submit_label,
     truncate_json_payload,
 )
+from apply_pilot.interaction import CLIInteractionBridge, InteractionBridge
 from apply_pilot.qa_memory import QAMemoryStore, normalize_company
 from apply_pilot.resume_router import SelectedResume, select_best_resume
 from apply_pilot.schemas import (
@@ -50,6 +51,7 @@ class AgentRunState:
     selected_resume: SelectedResume | None = None
     target_url: str = ""
     restored_domains: set[str] = field(default_factory=set)
+    bridge: InteractionBridge | None = None
 
     def record_memory_hit(self, field_key: str) -> None:
         cleaned = field_key.strip()
@@ -83,12 +85,22 @@ def build_agent_tools(
     explicit_resume_label: str | None = None,
     browser: Any = None,
     session_store: BrowserSessionStore | None = None,
+    bridge: InteractionBridge | None = None,
     interactive: bool = True,
     headless: bool = False,
 ) -> Tools:
     """Create a browser-use 1.0 Tools instance exposing ApplyPilot's custom actions."""
     tools = Tools()
     allow_prompt = interactive and not headless
+    active_bridge = bridge if bridge is not None else state.bridge
+    is_custom_bridge = active_bridge is not None and not isinstance(active_bridge, CLIInteractionBridge)
+
+    def _emit_tool_log(message: str, *, level: str = "info", tool_name: str = "") -> None:
+        if is_custom_bridge and active_bridge is not None:
+            active_bridge.emit_threadsafe(
+                "log",
+                {"level": level, "logger": "apply_pilot.tools", "kind": "tool", "tool": tool_name, "message": message},
+            )
 
     @tools.action(
         "Escalate a blocking obstacle to the human operator (CAPTCHA, login/2FA wall, "
@@ -147,57 +159,50 @@ def build_agent_tools(
             )
 
         affected_domains: set[str] = set()
+        current_tab_url = ""
+        if browser is not None:
+            try:
+                cur_url = await _cdp_eval(browser, "location.href", await_promise=False)
+                if isinstance(cur_url, str) and cur_url:
+                    current_tab_url = cur_url
+            except Exception:
+                pass
         if category == "login_or_2fa" and session_store is not None:
             if state.target_url:
                 d = extract_registrable_domain(state.target_url)
                 if d:
                     affected_domains.add(d)
-            if browser is not None:
-                try:
-                    cur_url = await _cdp_eval(browser, "location.href", await_promise=False)
-                    if isinstance(cur_url, str) and cur_url:
-                        d = extract_registrable_domain(cur_url)
-                        if d:
-                            affected_domains.add(d)
-                except Exception:
-                    pass
+            if current_tab_url:
+                d = extract_registrable_domain(current_tab_url)
+                if d:
+                    affected_domains.add(d)
             if affected_domains:
                 purged = session_store.purge_domains(affected_domains)
                 if purged > 0:
-                    console.print(
-                        f"[yellow]Saved session for {escape(', '.join(sorted(affected_domains)))} "
+                    purge_msg = (
+                        f"Saved session for {', '.join(sorted(affected_domains))} "
                         f"appears expired/invalidated by portal; auto-cleaned {purged} stale cookies "
-                        "from session store.[/yellow]"
+                        "from session store."
                     )
-
-        lines = [f"[bold]Category:[/bold] {category}"]
-        if field_name:
-            lines.append(f"[bold]Field:[/bold] {field_name}")
-        lines.append(f"[bold]Question:[/bold] {question}")
-        lines.append("")
-        lines.append(
-            "[dim]Reply options:\n"
-            "  • Type the exact value to fill into the field\n"
-            "  • Press Enter or type 'done' after resolving it directly in Chrome\n"
-            "  • Type 'skip' to leave it blank and flag for later review\n"
-            "  • Type 'abort' to stop this run immediately[/dim]"
-        )
-
-        print("\a", end="", flush=True)
-        console.print()
-        console.print(
-            Panel(
-                "\n".join(lines),
-                title="Human Intervention Needed",
-                border_style="bold yellow",
-            )
-        )
+                    console.print(f"[yellow]{escape(purge_msg)}[/yellow]")
+                    _emit_tool_log(purge_msg, level="warning", tool_name="ask_human")
 
         try:
-            raw_reply: str = await asyncio.to_thread(
-                input,
-                "Your response (value / done / skip / abort): ",
-            )
+            if is_custom_bridge and active_bridge is not None:
+                raw_reply = await active_bridge.ask_human(
+                    category=category,
+                    field_name=field_name,
+                    question=question,
+                    current_url=current_tab_url or state.target_url,
+                )
+            else:
+                cli_bridge = active_bridge if active_bridge is not None else CLIInteractionBridge()
+                raw_reply = await cli_bridge.ask_human(
+                    category=category,
+                    field_name=field_name,
+                    question=question,
+                    current_url=current_tab_url or state.target_url,
+                )
         except (EOFError, KeyboardInterrupt):
             state.interventions.append(
                 HumanInterventionLog(
@@ -237,9 +242,9 @@ def build_agent_tools(
                     force_reset_saved_at=True,
                 )
                 if saved_count > 0:
-                    console.print(
-                        f"[green]Saved {saved_count} session cookies across {domain_count} domain(s).[/green]"
-                    )
+                    saved_msg = f"Saved {saved_count} session cookies across {domain_count} domain(s)."
+                    console.print(f"[green]{escape(saved_msg)}[/green]")
+                    _emit_tool_log(saved_msg, tool_name="ask_human")
             guidance = (
                 "The human operator indicated they resolved the blocker directly in Chrome "
                 "(or completed the action). Re-inspect the current page state and continue "
@@ -301,6 +306,7 @@ def build_agent_tools(
         state.job_context = ctx
 
         message = f"Saved JobContext for {ctx.role_title or 'role'} at {ctx.company or 'company'}."
+        _emit_tool_log(message, tool_name="save_job_context")
 
         if profile is not None:
             if explicit_resume_label is None:
@@ -359,6 +365,7 @@ def build_agent_tools(
         )
         matches = qa_store.search(query, company=effective_company, limit=8)
         if not matches:
+            _emit_tool_log(f"Q&A lookup '{query}': 0 matches", tool_name="lookup_qa_memory")
             return ActionResult(
                 extracted_content=(
                     f"No saved Q&A memory entries matched {query!r}"
@@ -379,6 +386,10 @@ def build_agent_tools(
             }
             for entry in matches
         ]
+        _emit_tool_log(
+            f"Q&A lookup '{query}': matched {', '.join(entry.field_key for entry in matches)}",
+            tool_name="lookup_qa_memory",
+        )
         return ActionResult(
             extracted_content=(
                 "Matched Q&A memory entries (company-scoped entries take priority over global): "
@@ -427,6 +438,10 @@ def build_agent_tools(
                     build_fill_fields_js(entries),
                     await_promise=True,
                 )
+                _emit_tool_log(
+                    f"fill_form_fields: submitted {len(entries)} field(s)",
+                    tool_name="fill_form_fields",
+                )
                 return ActionResult(extracted_content=json.dumps(res, ensure_ascii=False))
             except Exception as exc:
                 return ActionResult(error=f"fill_form_fields failed: {exc}")
@@ -460,6 +475,7 @@ def build_agent_tools(
                             "stop now and finish with status='ready_for_review'."
                         )
                     )
+                _emit_tool_log(f"click_nav_button: '{button_text}'", tool_name="click_nav_button")
                 return ActionResult(extracted_content=json.dumps(res, ensure_ascii=False))
             except Exception as exc:
                 return ActionResult(error=f"click_nav_button failed: {exc}")
